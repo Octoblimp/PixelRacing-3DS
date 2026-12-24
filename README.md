@@ -89,6 +89,19 @@ The game's Settings screen has two extra pages at the end of its carousel:
 - **.3dsx:** copy it to `sdmc:/3ds/` and start it from the Homebrew Launcher. The .3dsx keeps
   its progress in `sdmc:/3ds/PixelRacing3D/`.
 
+### The CIA stays on a black screen, but the .3dsx works
+
+If your New 3DS was region-changed (a Japanese console changed to USA, for
+example), system settings left over from the old region can stop the CIA from
+starting. The CIA uses the New 3DS's 178 MB memory mode, so the console has to
+restart into that mode first, and that restart is what fails. The `.3dsx`
+doesn't need it.
+
+To fix it, make a NAND backup, then follow "Fixing locale-related issues" in
+the [region changing guide](https://3ds.hacks.guide/region-changing). Your
+installed games and saves stay, but the system settings and Miis are reset.
+This fixed the same problem with NFSU2-3DS on a region-changed New 3DS.
+
 ## Wireless races
 
 1. Everyone goes into the menus (any screen after the title) and presses **SELECT**.
