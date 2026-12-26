@@ -23,6 +23,8 @@ if (-not [System.IO.Path]::IsPathRooted($Target)) { $Target = Join-Path $root $T
 if ($OutDir -eq "") { $OutDir = Join-Path $Work "shots" }
 New-Item -ItemType Directory -Force -Path $Work, $OutDir | Out-Null
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+# The same capture and key posting as run_azahar.ps1, with key down and key up apart so that both
+# windows can hold a key at the same time.
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -57,6 +59,7 @@ foreach ($n in "A", "B") {
     if (-not (Test-Path (Join-Path $dir "azahar.exe"))) { Copy-Item -Recurse $AzaharDir $dir }
     $cfg = Join-Path $dir "user\config"
     New-Item -ItemType Directory -Force -Path $cfg, (Join-Path $dir "user\sdmc\3ds") | Out-Null
+    # Start from the user's own settings, minus the paths that point into the default folder.
     $lines = Get-Content $src | Where-Object { $_ -notmatch '^(nand|sdmc)_directory' -and $_ -notmatch '^Paths\\recentFiles' }
     $lines = $lines | ForEach-Object {
         if ($_ -match '^Multiplayer\\nickname=') { "Multiplayer\nickname=Player$n" }
@@ -87,6 +90,7 @@ foreach ($n in "A", "B") {
     }
 }
 
+# The first UI element of that name under $parent, waiting up to 5 s for it; $null if none.
 function Find-Element($parent, $name, $scope = [System.Windows.Automation.TreeScope]::Descendants) {
     $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $name)
     for ($i = 0; $i -lt 20; $i++) {
@@ -97,6 +101,8 @@ function Find-Element($parent, $name, $scope = [System.Windows.Automation.TreeSc
     return $null
 }
 
+# Drive one instance's Multiplayer > Direct Connect to Room dialog. The address and port in it come
+# from the config written above.
 function Join-Room($proc, $hwnd) {
     $win = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
     $menu = Find-Element $win "Multiplayer"
@@ -104,6 +110,8 @@ function Join-Room($proc, $hwnd) {
     try { $menu.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand() }
     catch { $menu.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
     Start-Sleep -Milliseconds 500
+    # Qt opens menus and dialogs as top-level windows of their own, so look through all of the
+    # process's windows.
     $desk = [System.Windows.Automation.AutomationElement]::RootElement
     $pidCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $proc.Id)
     $item = $null
@@ -158,6 +166,7 @@ try {
         Start-Sleep -Seconds 2
         $pc = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $procs[$n].Id)
         foreach ($w in [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $pc)) {
+            # a failed join shows up as a dialog of this name: report its text
             if ($w.Current.Name -eq "Error") {
                 $t = ($w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }) -join " "
                 throw "Azahar $n could not join: $t"

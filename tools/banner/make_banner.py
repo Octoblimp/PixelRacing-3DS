@@ -99,6 +99,7 @@ SOUND_RATE = 32000
 # Wii data
 
 
+# Layout, panes by name, Loop and Start animations, and the textures as RGBA arrays.
 def load_wii(wii):
     arc = Path(wii) / "banner" / "arc"
     lay = brlyt.parse_brlyt((arc / "blyt" / "banner.brlyt").read_bytes())
@@ -112,11 +113,13 @@ def load_wii(wii):
     return lay, panes, loop, start, tex
 
 
+# The first texture of a picture pane's material.
 def pane_texture(lay, tex, pane):
     mat = lay["materials"][pane["material"]]
     return tex[lay["textures"][mat["textures"][0]]]
 
 
+# The keys of one animated value of a pane (tags and targets: brlyt.py), or None.
 def track(anim, pane, tag, target):
     for t, tg, keys in anim["panes"].get(pane, []):
         if t == tag and tg == target:
@@ -157,6 +160,7 @@ def check_start_matches_loop(loop, start):
 # Geometry
 
 
+# Where the pane's anchor sits in its rectangle; the origin byte is row * 3 + column.
 ORIGIN_X = {0: 0.0, 1: 0.5, 2: 1.0}       # left, centre, right
 ORIGIN_Y = {0: 0.0, 1: 0.5, 2: 1.0}       # top, centre, bottom
 
@@ -287,6 +291,8 @@ def premul_resize(rgba, w, h):
     return np.clip(np.round(np.concatenate([rgb, a], -1) * 255), 0, 255).astype(np.uint8)
 
 
+# Spread colours from the texels in `have` to their empty neighbours, one texel per step (the
+# image wraps).
 def grow(rgb, have, steps=8):
     rgb = rgb.copy()
     have = have.copy()
@@ -415,6 +421,7 @@ def build_sound(wii):
         x = x.reshape(-1, ch).mean(1)
     n = int(round(len(x) * SOUND_RATE / rate))
     y = resample(x, n)
+    # short fades against clicks at the ends, then keep the peak under full scale
     fin, fout = int(0.004 * SOUND_RATE), int(0.03 * SOUND_RATE)
     y[:fin] *= np.linspace(0, 1, fin)
     y[-fout:] *= np.linspace(1, 0, fout)
@@ -504,6 +511,7 @@ def build_bottom(g, frame=150):
 # bannertool and the BNR check
 
 
+# Nintendo LZ11 (type 0x11), as bannertool packs the banner's CGFX.
 def lz11_decompress(d):
     assert d[0] == 0x11
     n = d[1] | d[2] << 8 | d[3] << 16
@@ -545,6 +553,7 @@ def check_bnr(bnr, cgfx_bytes):
     """The BNR's common CGFX (LZ11 in the CBMD) must be ours, byte for byte."""
     d = Path(bnr).read_bytes()
     assert d[:4] == b"CBMD", "not a CBMD"
+    # CBMD header: offset of the common CGFX at 8, of the sound (CWAV) at 0x84
     off = struct.unpack_from("<I", d, 8)[0]
     cwav = struct.unpack_from("<I", d, 0x84)[0]
     got = lz11_decompress(d[off:cwav if cwav > off else len(d)])
@@ -553,6 +562,7 @@ def check_bnr(bnr, cgfx_bytes):
     return len(d), cwav
 
 
+# bannertool can report an error and still exit 0, so its output is checked too.
 def run(cmd):
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0 or "[ERROR]" in (r.stdout + r.stderr):
@@ -563,6 +573,8 @@ def run(cmd):
 # Preview
 
 
+# Save the frames as PNGs, plus a contact sheet with the first four, the icon and the animation
+# curves. Returns the paths written.
 def preview(g, scene, out, frames, icon):
     out.mkdir(parents=True, exist_ok=True)
     imgs = []
@@ -653,8 +665,7 @@ def main():
     if os.path.exists(bt):
         run([bt, "makebanner", "-ci", str(sub / "banner.cgfx"), "-a", str(sub / "banner.wav"),
              "-o", str(out / "banner.bnr")])
-        # SMDH text follows the user's other ports (ZombieOutbreakSim-3DS, NFSHP2-3DS): the
-        # HOME Menu bubble shows the long description over the publisher.
+        # The HOME Menu bubble shows the long description over the publisher.
         run([bt, "makesmdh", "-s", "3D Pixel Racing",
              "-l", "3D Pixel Racing iOS Game Port to Nintendo 3DS", "-p", "Octoblimp",
              "-i", str(out / "icon.png"), "-o", str(out / "icon.icn")])

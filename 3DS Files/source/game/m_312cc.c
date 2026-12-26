@@ -1,6 +1,7 @@
-/* m_312cc: per-car race logic (checkpoints, laps, split times, respawn, slipstream, human and
- * AI driving input), menu helpers, race-start asset loading, points and engine sounds.
- * Module range [0x000312cc, 0x00035df8). */
+/* m_312cc: per-car race logic (checkpoints, laps, split times, respawn, slipstream, human and AI
+ * driving input), car / colour / character / name screens, front-end asset loading, pit crew
+ * timers, points and engine sounds. Module range [0x000312cc, 0x00035df8).
+ * The car fields, pit boxes and setup table are described at the top of m_2d550.c. */
 #include "ios.h"
 #include "opt_menu.h"
 #include "net_game.h"
@@ -11,22 +12,24 @@
 #define M312_NPTS G_S32(0x3f948)   /* racing-line points (1-based) */
 #define M312_CLOCK G_F32(0x3f8ec)  /* race clock, ms */
 #define M312_PTS ((float *)G(0x45640)) /* racing line: {row, col} per point, in tiles */
-#define M312_MAXROW G_S32(0x3f8a4)
+#define M312_MAXROW G_S32(0x3f8a4) /* last row / column of the track grid */
 #define M312_MAXCOL G_S32(0x3f8a0)
 
-/* Game modes (values held in the slot table). */
-#define M312_MODE G_S32(0x3f9dc)
-#define M312_MODE_A G_S32(0x3ebe0) /* 1 */
-#define M312_MODE_B G_S32(0x3ebe4) /* 2 */
-#define M312_MODE_C G_S32(0x3ebe8) /* 3 */
-#define M312_MODE_D G_S32(0x3ebec) /* 4 */
-#define M312_MODE_E G_S32(0x3f9d8)
+/* Game modes (values held in the slot table). In A, B and D the cars from number 0x3e9ac on are
+ * only traffic. */
+#define M312_MODE G_S32(0x3f9dc) /* current mode */
+#define M312_MODE_A G_S32(0x3ebe0) /* 1: Capture the Flag */
+#define M312_MODE_B G_S32(0x3ebe4) /* 2: Hot Pursuit */
+#define M312_MODE_C G_S32(0x3ebe8) /* 3: Single Race */
+#define M312_MODE_D G_S32(0x3ebec) /* 4: Time Trial */
+#define M312_MODE_E G_S32(0x3f9d8) /* Championship */
 
+/* colours of the message lines */
 #define M312_WHITE G_U32(0x3eb7c)
 #define M312_HILITE G_U32(0x3eb84)
 
-/* Per-car control block: 0x14 bytes {u8 brake, u8 accel, u8 [2], u8 [3], .., u8 [6], u8 [7],
- * .., float steer @0xc, u8 skid @0x10}. */
+/* Per-car control block, 0x14 bytes: u8 +0 brake, +1 accelerate, +2 shift down / reverse, +3
+ * shift up, +6 nitro, +7 pad bit 0xa1; float +0xc steering; u8 +0x10 the AI wants to reverse. */
 #define M312_CTL(i) ((uint8_t *)G(0x5c210) + (i) * 0x14)
 /* Per-pad input block: 0x24 bytes, base 0x5c160 (analog at 0x8c/0x90, buttons at 0xa0..0xa8). */
 #define M312_PAD(i) ng_pad(i) /* 3DS: was 0x5c160 + i*0x24, see net_game.h */
@@ -45,6 +48,7 @@ static int m312cc_tile(int row, int col)
                                    m312cc_clamp(col, M312_MAXCOL)];
 }
 
+/* -1, 0 or 1 */
 static float m312cc_sign(float v)
 {
     if (v < 0.0f)
@@ -52,6 +56,7 @@ static float m312cc_sign(float v)
     return (float)(v > 0.0f);
 }
 
+/* t in ms as mm:ss:cc (minutes, seconds, hundredths) */
 static void m312cc_fmt_time(char *dst, int t)
 {
     sprintf(dst, "%02d:%02d:%02d", (t / 60000) % 60, (t / 1000) % 60, (t / 10) % 100);
@@ -83,7 +88,9 @@ static void m312cc_gap(char *dst, uint8_t *c, int o, int off)
         sprintf(dst, "+%s ", buf);
 }
 
-/* Split time `stage` (1 or 2) reached: time field `off` (0xc0 / 0xc4), bonus string slot. */
+/* Split time `stage` (1 or 2) reached: stores the clock in field `off` (0xc0 / 0xc4) and shows
+ * the lap time so far and the gap to the car ahead for 3 s. In Capture the Flag the carrier gets
+ * 3 points, shown with the string at bonus_str. */
 static void m312cc_split(uint8_t *c, int car, int off, int stage, uint32_t bonus_str)
 {
     float clock = M312_CLOCK;
@@ -115,6 +122,7 @@ static void m312cc_split(uint8_t *c, int car, int off, int stage, uint32_t bonus
     AT_U8(c, 0x1d3) = 0xff;
     AT_S32(c, 0x128) = (int)(clock + 3000.0f);
     AT_S32(c, 0x94) = stage;
+    /* 0x98 only counts splits taken in order, so driving back and forth earns nothing */
     if (AT_S32(c, 0x98) == stage - 1) {
         AT_S32(c, 0x98) = stage;
         if (M312_MODE == M312_MODE_A && AT_S32(c, 0x104) != 0) {
@@ -130,7 +138,7 @@ static void m312cc_split(uint8_t *c, int car, int off, int stage, uint32_t bonus
     }
 }
 
-/* "Wrong way" message. */
+/* "Wrong way" message, for 2 s. */
 static void m312cc_wrong_way(uint8_t *c)
 {
     AT_S32(c, 0x128) = (int)(M312_CLOCK + 2000.0f);
@@ -156,8 +164,9 @@ static float m312cc_near(float a, float ref)
     return a;
 }
 
-/* Bring the car's body heading (0x248) within 180 of its travel heading (0x244), then return
- * the reference heading blended between them by speed (body at speed, travel when slow). */
+/* Bring the heading of travel (0x248) within 180 of the heading of the car (0x244), then return
+ * the reference heading blended between them by speed: travel at 40 and faster, the car itself
+ * when slow. */
 static float m312cc_ref_heading(uint8_t *c)
 {
     float h = AT_F32(c, 0x248), t = AT_F32(c, 0x244), k;
@@ -174,8 +183,9 @@ static float m312cc_ref_heading(uint8_t *c)
     return fn_00038a20(h * (1.0f - k) + t * k);
 }
 
-/* Advance the look-ahead point (0x80) along the racing line while it gets further away but
- * stays within `lim`, at most 5 points ahead of the checkpoint. */
+/* Set the look-ahead point (0x80), the point of the racing line to steer for: the one after the
+ * checkpoint (two after it on a crossing), then further along the line while the points get
+ * further away but stay within `lim`, at most 5 points ahead of the checkpoint. */
 static void m312cc_look_ahead(uint8_t *c, int tile, float lim)
 {
     int npts = M312_NPTS, n;
@@ -257,7 +267,8 @@ static void m312cc_human_drive(int car, uint8_t *c, int pad, int tile)
     float sx, sy, v, sgn, steer_in, lim, tx, tz, ang, ref, diff, k, steer, spd;
 
     if ((unsigned)(st - 1) < 3) {
-        /* in the pit box: hold the brake, accelerate out when the pit stop is done */
+        /* pit stop: braked while in the box (2, 3); on the way in (1) only the throttle works and
+         * fn_0002d550 steers */
         ctl[0] = st == 2 || st == 3;
         ctl[1] = p[0xa8] ? (st != 2 && st != 3) : 0;
         ctl[2] = 0;
@@ -265,6 +276,8 @@ static void m312cc_human_drive(int car, uint8_t *c, int pad, int tile)
         return;
     }
 
+    /* 0x8c is always -1 (tick_fill_pad), so the steering is the analog value 0x90. The other
+     * cases are full left / right buttons. */
     sx = AT_F32(p, 0x8c);
     sy = AT_F32(p, 0x90);
     if (sx < 0.0f) {
@@ -277,11 +290,13 @@ static void m312cc_human_drive(int car, uint8_t *c, int pad, int tile)
         v = sy > 0.0f ? 100.0f : 0.0f;
         sgn = (float)(v > 0.0f);
     }
+    /* squared response: finer steering near the middle */
     v = v * v;
-    /* steering sensitivity of the player's setup (table of 12-byte entries at 0x3ea24) */
+    /* times the handling of the car type */
     steer_in = sgn * fabsf(v / 125.0f) *
                G_F32(0x3ea24 + AT_S32(G(0x47544), car * 0x18) * 12);
 
+    /* look further ahead the faster the car goes, at least half a tile */
     spd = AT_F32(c, 0x254);
     lim = spd * 55.0f;
     if (spd > 5.0f && lim < 406.0f)
@@ -294,13 +309,15 @@ static void m312cc_human_drive(int car, uint8_t *c, int pad, int tile)
     tz = M312_PTS[n * 2 + 1] * 812.0f;
     m312cc_aim(c, tx, tz, &ang, &ref);
 
-    /* auto-steer towards the racing line, blended with the stick by speed */
+    /* steering help: turn towards the racing line, blended with the stick by speed and by the
+     * option 0x3e9bc (0..3) */
     spd = AT_F32(c, 0x254);
     diff = ang - ref;
     if (spd < 5.0f)
         diff = (diff + diff) / (spd / 100.0f + 1.0f);
     diff *= m312cc_sign(AT_F32(c, 0x264));
     k = spd * G_F32(0x3e9bc) / 66.0f;
+    /* always a little help on straights and crossings; at most 80%, none when slow or reversing */
     if (((unsigned)(tile - 1) < 2 || tile == 7 || tile == 8) && (double)k < 0.1)
         k = 0.1f;
     if (spd < 2.0f) {
@@ -322,21 +339,23 @@ static void m312cc_human_drive(int car, uint8_t *c, int pad, int tile)
         ctl[0] = p[0xa7]; /* brake */
     else if (p[0xa8])
         ctl[1] = p[0xa8]; /* accelerate */
+    /* shift down / reverse, shift up, nitro, bit 0xa1 */
     ctl[2] = p[0xa4];
     ctl[3] = p[0xa5];
     ctl[6] = p[0xa0];
     ctl[7] = p[0xa1];
 }
 
-/* AI driver (part of fn_000312cc). tile: track tile under the car at the start of the update;
- * b42 / b1: see fn_000312cc. */
+/* AI driver (part of fn_000312cc): picks a point to steer for (tx, tz), then sets the controls.
+ * tile: track tile under the car at the start of the update; b42 / b1: see fn_000312cc. */
 static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
 {
     uint8_t *ctl = M312_CTL(car);
     int brake = 0, n, npts, j, lim_i;
     float thr, lim, spd, tx, tz, ang, ref, diff, steer, base;
 
-    /* tyre wear: brake (for the pits) when worn more than the car's allowance */
+    /* Is a pit stop needed? Up to the pit code below `brake` means "fuel and tyres are still
+     * fine". The limits differ per car so that they do not all stop on the same lap. */
     thr = (float)(M312_NCARS - 2 - car) / 10.0f;
     if (!((double)AT_F32(c, 0x20) < (double)thr + 0.3)) {
         float wear = AT_F32(c, 0x3f0) + AT_F32(c, 0x44c) + AT_F32(c, 0x4a8) + AT_F32(c, 0x504);
@@ -368,7 +387,8 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
         if (G_S32(0x3f8e0) == 0 || brake) {
             brake = 0;
         } else {
-            /* pit stop on alternate laps (or when the tyres are worn) */
+            /* pit stop: on every other lap (even or odd by car number) or when low on fuel, but
+             * not on the last lap */
             int laps = AT_S32(c, 0x8c), cp, k, fp;
             uint8_t *slot = NULL;
 
@@ -377,6 +397,7 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
                 brake = 0;
                 goto steer;
             }
+            /* a box is reserved: slow down over the last points of the lap */
             cp = AT_S32(c, 0x84);
             if (AT_S32(c, 0x74) > -1)
                 brake = AT_F32(c, 0x254) > (float)((npts - 1 - cp) * 4 + 6);
@@ -384,7 +405,7 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
                 brake = 0;
             if (cp <= npts - 5)
                 goto steer;
-            /* claim a free pit box (4 boxes of 0x34 bytes, car index at 0x1c) */
+            /* claim a free pit box from 4 points before the end of the lap */
             for (k = 0;; k++) {
                 int mine = AT_S32(c, 0x74);
                 if (k > 3)
@@ -406,7 +427,7 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
                 pt[0] = M312_PTS[fp * 2] * 812.0f;
                 pt[1] = 0.0f;
                 pt[2] = M312_PTS[fp * 2 + 1] * 812.0f;
-                /* pit box position */
+                /* position of the box; brake for it by distance */
                 fn_0000fb78(k, tile, (int)(uintptr_t)box, (int)(uintptr_t)aux);
                 fn_00037dec(pt, box, box);
                 me[0] = AT_F32(c, 0x2bc);
@@ -418,6 +439,8 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
                 nx = cp + 1;
                 if (nx > npts)
                     nx = 1;
+                /* at the box: aim beside it first and then straight in, on the side the box is
+                 * on */
                 if (nx == fp || cp == fp) {
                     g = (float)G_S32(0x3e9d0);
                     if (tile == 2) {
@@ -436,6 +459,8 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
         uint8_t *ct;
         float a[3], b[3], dist, sgn, kk, rad, near, fx, fz;
 
+        /* choose the target. Hot Pursuit: police car number n takes the n-th criminal still in
+         * the race, or the last one there is */
         if (M312_MODE == M312_MODE_B) {
             int ncars = M312_NCARS, rank = 0, cnt = 0;
             for (j = 0; j < ncars; j++) {
@@ -456,13 +481,14 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
                 }
             }
             AT_S32(c, 0x110) = t;
-            if (t < 0) {
+            if (t < 0) { /* no criminal left: this car is finished */
                 AT_S32(c, 0xf4) = 1;
                 t = 0;
                 AT_S32(c, 0x110) = 0;
             }
         } else {
             if (M312_MODE == M312_MODE_A) {
+                /* the flag carrier; car NCARS is a stand-in placed where the free flag is */
                 t = G_S32(0x3f9b0) < 0 ? M312_NCARS : G_S32(0x3f9d4);
                 AT_S32(c, 0x110) = t;
             } else {
@@ -475,6 +501,8 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
         }
         ct = M312_CAR(t);
         npts = M312_NPTS;
+        /* gap: racing-line points this car is ahead of the target. Drive forwards when behind it
+         * and backwards when ahead; next to it, the way the target drives */
         gap = npts * AT_S32(c, 0x90) + AT_S32(c, 0x84) - AT_S32(ct, 0x84) -
               AT_S32(ct, 0x90) * npts;
         brake = 0;
@@ -499,7 +527,7 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
         } else if (AT_S32(c, 0x120) != 1 || gap < 1) {
             goto follow;
         }
-        /* catching the target: brake if faster than it */
+        /* going away from the target: brake unless the target is more than 5 faster than this car */
         if (AT_F32(c, 0x254) > 5.0f)
             brake = AT_F32(c, 0x254) + 5.0f > AT_F32(ct, 0x254);
     follow:
@@ -513,7 +541,7 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
         ct = M312_CAR(AT_S32(c, 0x110));
         tx = M312_PTS[n * 2] * 812.0f;
         tz = M312_PTS[n * 2 + 1] * 812.0f;
-        /* aim at a point in front of the target car, further ahead the faster it goes */
+        /* close by, aim at a point in front of the target car, further ahead the faster it goes */
         sgn = m312cc_sign(AT_F32(ct, 0x264));
         kk = (AT_F32(ct, 0x254) * 6.0f + 20.0f) * sgn;
         rad = AT_F32(ct, 0x248) * 0.0174533f;
@@ -525,6 +553,7 @@ static void m312cc_ai_drive(int car, uint8_t *c, int tile, int b42, int b1)
             tz = tz * w + fz * (1.0f - w);
             tx = tx * w + fx * (1.0f - w);
         }
+        /* 0x10: remember the point */
         AT_F32(c, 0x10) = fx;
         AT_S32(c, 0x14) = AT_S32(c, 0x2b4);
         AT_F32(c, 0x18) = fz;
@@ -551,6 +580,7 @@ steer:
             rel = ref - a;
             if (!(fabsf(rel) < 250.0f / (dist + -90.0f) + 2.0f))
                 continue;
+            /* a chaser does not avoid the car it is after, it rams it */
             if (b1 != 1 || (AT_S32(cj, 0x10c) == 0 && AT_S32(cj, 0x104) == 0))
                 kk = 45.0f;
             else if (b42 == 1)
@@ -569,16 +599,18 @@ steer:
     else
         steer = diff * m312cc_sign(AT_F32(c, 0x264));
     AT_F32(ctl, 0xc) = steer;
-    /* 0x10: stuck / turning on the spot */
+    /* 0x10: the target is behind and the car hardly moves: reverse until it is within 60 degrees */
     if (fabsf(diff) > 80.0f && ctl[0x10] == 0 && AT_F32(c, 0x254) < 5.0f)
         ctl[0x10] = 1;
     if (fabsf(diff) < 60.0f && ctl[0x10] != 0)
         ctl[0x10] = 0;
+    /* less steering lock at speed */
     spd = AT_F32(c, 0x254);
     lim_i = (int)(spd * -1.5f + 120.0f);
     if (fabsf(AT_F32(ctl, 0xc)) > (float)lim_i)
         AT_F32(ctl, 0xc) = (float)(lim_i * (int)m312cc_sign(AT_F32(ctl, 0xc)));
 
+    /* accelerate while roughly on course, brake in sharp turns; later cars are more careful */
     base = (float)(50 - car);
     if (!brake) {
         if (fabsf(diff) < base + spd * -0.5f || spd < 3.0f)
@@ -587,6 +619,7 @@ steer:
     if ((spd > 4.0f && fabsf(diff) > base + spd / -3.0f) || brake)
         ctl[0] = 1; /* brake */
 
+    /* speed limits: 22 (chasers may exceed it to keep up with the target), 10..15 for traffic */
     if (M312_MODE == M312_MODE_B) {
         if (AT_S32(c, 0x10c) == 0 && AT_S32(c, 0x108) == 0) {
             if (spd > 10.0f)
@@ -598,6 +631,7 @@ steer:
             ctl[1] = 0;
     } else if ((M312_MODE == M312_MODE_D || M312_MODE == M312_MODE_A) &&
                G_S32(0x3e9ac) <= car) {
+        /* one traffic car is allowed to drive faster */
         if (spd > 10.0f && car != G_S32(0x3e9ac) + 1)
             ctl[1] = 0;
         if (spd > 14.0f && car != G_S32(0x3e9ac) + 1)
@@ -670,8 +704,8 @@ static void m312cc_watch(int car, int pad, uint8_t *c, int tile)
 }
 #endif
 
-/* 0x000312cc -- per-car race update: checkpoints, laps, split times, respawn, slipstream,
- * then the driving input (pad >= 0: human pad, pad < 0: AI, pad == -2: idle) (guess) */
+/* 0x000312cc -- per-car race update: checkpoints, laps, split times, respawn, slipstream, then
+ * the driving input (pad >= 0: human pad, -1: AI, -2: nobody). Called by fn_0002d550 every tick. */
 void fn_000312cc(int car, int pad)
 {
     uint8_t *c = M312_CAR(car);
@@ -679,7 +713,8 @@ void fn_000312cc(int car, int pad)
     int b42, b1, row, col, cp, ord, tile, ok, npts, clk, fp, dir, px, pz, i;
     float clock;
 
-    /* b42: car takes part in the "chase" scoring; b1: car is a chaser (mode B/A). */
+    /* b42: the car is chased (criminal or flag carrier); b1: it is a chaser (police, or anyone
+     * after the flag). */
     b42 = AT_S32(c, 0x10c) != 0 ||
           (M312_MODE == M312_MODE_A && AT_S32(c, 0x104) != 0);
     b1 = AT_S32(c, 0x108) != 0 ||
@@ -696,6 +731,10 @@ void fn_000312cc(int car, int pad)
     npts = M312_NPTS;
 
     /* ---- checkpoint progress ---- */
+    /* The checkpoint 0x84 follows the racing-line order of the tile under the car, one point at a
+     * time. A crossing tile belongs to two parts of the line, so it is skipped. In Capture the
+     * Flag 0x45e38 marks the points the carrier has passed, one point of score each. ok = 0: off
+     * the line or driving back. */
     ok = 1;
     if ((unsigned)(tile - 7) < 2) {
         /* crossing tile: keep the checkpoint */
@@ -732,6 +771,7 @@ void fn_000312cc(int car, int pad)
     } else if (ord == cp - 1 || ord == cp - 1 + npts) {
         int e = AT_S32(c, 0xe4);
         AT_S32(c, 0x84) = ord;
+        /* police cars may drive backwards; anyone else is put back after two points */
         if (AT_S32(c, 0x108) == 0)
             AT_S32(c, 0xe4) = ++e;
         if (e >= 2)
@@ -760,6 +800,7 @@ void fn_000312cc(int car, int pad)
     AT_S32(c, 0xac) = (int)(clock - (float)AT_S32(c, 0xbc));
     ord = AT_S32(c, 0x84);
 
+    /* split times at one and two thirds of the line */
     if (ord > G_S32(0x3f94c) && ord < G_S32(0x3f950) && AT_S32(c, 0x94) == 0) {
         m312cc_split(c, car, 0xc0, 1, 0x47df0);
         goto respawn_check;
@@ -771,7 +812,8 @@ void fn_000312cc(int car, int pad)
 
     npts = M312_NPTS;
     if (cp == npts && ord == 1 && AT_S32(c, 0xf4) == 0) {
-        /* crossed the finish line forwards */
+        /* crossed the finish line forwards. The lap only counts with both splits taken and over
+         * 30 s (against short cuts); the first crossing, at the start, always does */
         int total, laps, valid;
 
         AT_S32(c, 0x90)++;
@@ -794,6 +836,7 @@ void fn_000312cc(int car, int pad)
         AT_S32(c, 0xb0) = 150;
         AT_S32(c, 0x98) = 0;
         laps = ++AT_S32(c, 0x8c);
+        /* lap sounds for the human players */
         if (G_S32(0x3e9b0) > car && laps >= 1 && !(G_U8(0x3f928) & 1)) {
             int snd = 0, vol = 0;
             total = G_S32(0x3e9d4);
@@ -874,7 +917,7 @@ void fn_000312cc(int car, int pad)
         }
         AT_S32(c, 0x128) = (int)(clock + 3000.0f);
         if (AT_S32(c, 0xf4) == 0 && M312_MODE == M312_MODE_D && AT_S32(c, 0x8c) < total) {
-            /* time attack: extra time for the next lap */
+            /* Time Trial: extra time for the next lap */
             float base = (float)(int)G_F32(0x3ead4 + G_S32(0x3f8b0) * 4);
             AT_F32(c, 0x124) += (base + (float)(total - AT_S32(c, 0x90)) / G_F32(0x3e9b8)) *
                                 900.0f;
@@ -909,9 +952,12 @@ respawn_check:
         goto slipstream;
 
 respawn:
-    /* off the racing line too long / off the road: put the car back on the line */
+    /* off the racing line too long (over 125 ms), stuck at a wall or on a tile without road
+     * (types 0, 9, 10): put the car back on the line */
     if (AT_S32(c, 0x34) > 3 || G_U8(0x3fab8) != 0)
         goto slipstream;
+    /* it costs a criminal 10 damage; if that wrecks it, the police car that hit it last scores 10.
+     * The flag carrier loses the flag */
     if (M312_MODE == M312_MODE_B) {
         if (AT_S32(c, 0x10c) != 0) {
             AT_S32(c, 0x114) += 10;
@@ -940,6 +986,8 @@ respawn:
     AT_S32(c, 0x78) = -1;
     npts = M312_NPTS;
     dir = AT_S32(c, 0x120);
+    /* fp: the point to return to, one behind the last checkpoint (the checkpoint itself after
+     * driving backwards), but not on a crossing */
     fp = cp - dir;
     if (dir == 1) {
         if (fp <= 0) {
@@ -968,6 +1016,7 @@ respawn:
     }
     {
         int out[4];
+        /* spread the cars in a 4-wide grid over the tile */
         float x = (float)px * 812.0f + (float)(car % 4) * 812.0f * 0.5f / 3.0f + -203.0f;
         float z = (float)pz * 812.0f + (float)(car / 4) * 812.0f * 0.5f / 3.0f + -203.0f;
         float y;
@@ -988,13 +1037,14 @@ respawn:
     AT_S32(c, 0x2fc) = 0;
     AT_S32(c, 0x300) = 0;
     AT_S32(c, 0x254) = 0;
+    /* no collisions for 200 ticks; fn_0000f9a8 turns the car along the line */
     AT_S32(c, 0xe8) = 200;
     AT_S32(c, 0x24c) = 0;
     fn_00030fcc(car);
     fn_0000f9a8(car, fp);
 
 slipstream:
-    /* ---- slipstream (0x58: 0..1) ---- */
+    /* ---- slipstream (0x58: 0..1): builds up close behind another car, fades slowly ---- */
     {
         float *slip = &AT_F32(c, 0x58);
         if (*slip > 0.0f) {
@@ -1012,7 +1062,7 @@ slipstream:
             dist = fn_00037e54(d);
             if (i == car || !(dist < 1218.0f) || !(dist > 0.0f))
                 continue;
-            /* same travel direction? */
+            /* do both cars point the same way? */
             a = AT_F32(ci, 0x244);
             m = AT_F32(c, 0x244);
             a = m312cc_near(a, m);
@@ -1055,7 +1105,7 @@ slipstream:
         m312cc_human_drive(car, c, pad, tile);
 }
 
-/* 0x00034810 -- play a sound panned to the player's half of a split screen (guess) */
+/* 0x00034810 -- set the volume of a sound, on the player's side of the speakers in split screen */
 void fn_00034810(int snd, int player, int vol)
 {
     if (G_S32(0x3e9b0) < 2) {
@@ -1066,7 +1116,8 @@ void fn_00034810(int snd, int player, int vol)
     }
 }
 
-/* 0x0003485c -- menu animation: background rotation and a 0..255 pulse (guess) */
+/* 0x0003485c -- menu / race clocks: rotation angle 0x5c168 and the 0..255 pulse 0x3fa30 used for
+ * blinking text */
 void fn_0003485c(void)
 {
     float a = G_F32(0x5c168) + 0.1f;
@@ -1086,12 +1137,13 @@ void fn_0003485c(void)
     }
 }
 
-/* 0x000348d8 -- pit crew animation: advance the 4 pit boxes' wheel-change timers and finish
- * the stop when all four are done (guess) */
+/* 0x000348d8 -- pit crew: advance the refuelling gauge and the wheel-change timers of the 4 pit
+ * boxes, and end the stop when they have all reached 360 */
 void fn_000348d8(void)
 {
+    /* timer steps per tick, one per wheel */
     static const float inc[4] = {2.0f, 2.5f, 2.7f, 1.8f};
-    static const int field[4] = {0x3f0, 0x44c, 0x4a8, 0x504}; /* tyre wear per wheel */
+    static const int field[4] = {0x3f0, 0x44c, 0x4a8, 0x504}; /* tyre condition of each wheel */
     uint8_t *base = (uint8_t *)G(0x44590);
     int i, k;
 
@@ -1118,7 +1170,8 @@ void fn_000348d8(void)
     }
 }
 
-/* 0x00034a98 -- menu idle timer: after 300 ticks fall back to the attract screen (guess) */
+/* 0x00034a98 -- timer 0x3f8d0 of the song title on screen: runs to 300, then the song counts as
+ * shown (0x3e9e8). The demo's title screen skips it. */
 void fn_00034a98(void)
 {
     if (G_S32(0x3e9ec) < 0)
@@ -1131,18 +1184,21 @@ void fn_00034a98(void)
         G_S32(0x3f8d0) = 300;
 }
 
+/* Loads a model and its texture into the same slot number. */
 static void m312cc_model(int slot, const char *smd, const char *png, float scale, int bounds)
 {
     fn_0003836c(slot, smd, scale, bounds, 0, G_U8(0x3e99c) & 1);
     fn_0000ff60(slot, png, 0x10);
 }
 
-/* 0x00034b04 -- load the race/menu assets: fonts, HUD, pit crew, world, flags, props (guess) */
+/* 0x00034b04 -- load the front-end assets: font, track pieces, pit crew, world, podium, flags and
+ * the menu props */
 void fn_00034b04(void)
 {
     char smd[256], png[256];
     int i;
 
+    /* start the setup screens at player 0 and car 0 */
     G_S32(0x3fa08) = 0;
     G_S32(0x3f9fc) = 0;
     G_S32(0x3fa00) = 0;
@@ -1171,6 +1227,7 @@ void fn_00034b04(void)
     G_U8(0x3f918) = 1;
     m312cc_model(0x86, "/models/others/world.smd", "/models/others/world.png", 1.6933333f, 0);
     m312cc_model(0x8f, "/models/others/podium.smd", "/models/others/podium.png", 1.27f, 1);
+    /* country flags of the 10 tracks */
     for (i = 0; i < 10; i++) {
         int slot = ((int *)G(0x4821c))[i];
         snprintf(smd, 0xff, "/models/flags/flag_%02d.smd", i + 1);
@@ -1199,7 +1256,7 @@ void fn_00034b04(void)
     fn_00004dac(0x82);
 }
 
-/* 0x000350c4 -- load team logo n on demand (model slot table at 0x47258) (guess) */
+/* 0x000350c4 -- load team logo n on demand (model slot table at 0x47258) */
 void fn_000350c4(int n)
 {
     int *tbl = (int *)G(0x47258);
@@ -1216,7 +1273,10 @@ void fn_000350c4(int n)
     fn_0000ff60(s, png, 0x10);
 }
 
-/* 0x0003517c -- award points to a car for its finishing place, per game mode (guess) */
+/* 0x0003517c -- add the points of a finished race to a car (0xa0, place from 1). Championship and
+ * single race: 10, 6, 4, 3, 2, 1. Time Trial: seconds left, laps and 3 for the fastest lap.
+ * Capture the Flag: the score collected. Hot Pursuit: a tenth of the damage dealt (police) or of
+ * the damage limit left (criminal), 1 more for escaping. */
 void fn_0003517c(int car, int place)
 {
     uint8_t *c = M312_CAR(car);
@@ -1233,6 +1293,7 @@ void fn_0003517c(int car, int place)
             if (AT_S32(c, 0xf4) != 0) {
                 r = (int)((float)AT_S32(c, 0xa0) + t);
             } else {
+                /* an AI car that is not done yet: estimate the time it still needs */
                 int d = (M312_NPTS - AT_S32(c, 0x84)) / 2;
                 int r3 = (int)(t - (float)d);
                 r = r3 < 0 ? AT_S32(c, 0xa0) : AT_S32(c, 0xa0) + r3;
@@ -1267,8 +1328,8 @@ void fn_0003517c(int car, int place)
     }
 }
 
-/* 0x00035450 -- engine and skid sound volume/pitch of a car on a player's channel, panned by
- * gains a (right) and b (left) (guess) */
+/* 0x00035450 -- engine and skid sound of a car on a player's channels: pitch and volume from the
+ * rpm, skidding from the acceleration and sideways speed. a / b: gains right / left. */
 void fn_00035450(int car, int player, float a, float b)
 {
     uint8_t *c = M312_CAR(car);
@@ -1278,6 +1339,7 @@ void fn_00035450(int car, int player, float a, float b)
     base = (float)G_S32(0x3e9b0) * 0.5f + 0.1f;
     if (AT_S32(c, 0x60) != 0)
         pitch += (float)AT_S32(c, 0x5c) / 700.0f;
+    /* louder under a bridge */
     if (AT_S32(c, 0x6c) != 0) {
         k = 15.0f;
         add = 20000.0f;
@@ -1298,8 +1360,9 @@ void fn_00035450(int car, int player, float a, float b)
     fn_0003613c(((int *)G(0x46e88))[player], (int)(w * b), (int)(w * a));
 }
 
-/* 0x00035600 -- multiplayer setup menu input: player car (0x14/0x15), colour (0x17) and
- * name entry (0x18); state 0x3fa24, setup table 0x47544 (0x18 bytes per player) (guess) */
+/* 0x00035600 -- input of the setup screens (0x3fa24) for player 0x3fa08: car (0x14), colour
+ * (0x15), character (0x17) and name (0x18). The choices go to the setup table 0x47544. Ok moves
+ * on to 0x3fa28, back returns. */
 void fn_00035600(void)
 {
     uint8_t *setup = (uint8_t *)G(0x47544);
@@ -1307,7 +1370,8 @@ void fn_00035600(void)
     int i;
 
     switch (G_S32(0x3fa24)) {
-    case 0x14:
+    case 0x14: /* car: cursor 0x3f9fc, 0x3fa00 is the one shown */
+        /* wait for the cross-fade to the chosen car */
         if (G_S32(0x3fa00) != G_S32(0x3f9fc))
             return;
         if (G_F32(0x3fa1c) != 1.0f)
@@ -1327,6 +1391,7 @@ void fn_00035600(void)
             fn_000360bc(G_S32(0x3ebcc));
         }
         e = setup + G_S32(0x3fa08) * 0x18;
+        /* Hot Pursuit: up / down choose police or criminal; car 11 (index 10) cannot be used */
         if (M312_MODE == M312_MODE_B) {
             if (G_S32(0x3fa00) == 10) {
                 AT_S32(e, 0xc) = 0;
@@ -1337,6 +1402,7 @@ void fn_00035600(void)
                     AT_S32(e, 0xc) = 0;
             }
         }
+        /* 0x4819c: cars unlocked */
         if ((G_U8(0x3fa74) & 1) &&
             (G_S32(0x3fa24) != 0x14 || M312_MODE != M312_MODE_B || G_S32(0x3f9fc) != 10) &&
             ((int *)G(0x4819c))[G_S32(0x3f9fc)] != 0) {
@@ -1357,7 +1423,7 @@ void fn_00035600(void)
         G_S32(0x3fa28) = 10;
         G_S32(0x3fa2c) = 0;
         break;
-    case 0x15:
+    case 0x15: /* colour: up / down turn the palette 0x3fa04 */
         G_U8(0x3fa50) = G_U8(0x3fa60) & 1;
         if (G_U8(0x3fa60) & 1)
             G_S32(0x3fa04)++;
@@ -1376,7 +1442,7 @@ void fn_00035600(void)
         G_S32(0x3fa28) = 0x14;
         G_S32(0x3fa2c) = 0;
         break;
-    case 0x17:
+    case 0x17: /* character: cursor 0x3f9f4, unlocked ones in 0x481c8 */
         if ((G_U8(0x3fa6c) & 1) && G_S32(0x3fa88) < 2) {
             if (++G_S32(0x3f9f4) > 9)
                 G_S32(0x3f9f4) = 0;
@@ -1424,6 +1490,7 @@ void fn_00035600(void)
             fn_000360bc(G_S32(0x3ebcc));
         }
         if (G_U8(0x3fa64) & 1) {
+            /* the character '%' is left out, it would break the printf formats */
             if (++G_S32(0x3f9f0) == 5)
                 G_S32(0x3f9f0) = 6;
             if (G_S32(0x3f9f0) > 0x3a)
@@ -1446,10 +1513,12 @@ void fn_00035600(void)
                 G_S32(0x3fa0c) = G_S32(0x3fa08) + 1; /* next player */
                 G_S32(0x3fa28) = 0x14;
             } else {
+                /* last player done: choose the opponents, name the cars and go to the track
+                 * screen */
                 fn_000117b0();
                 for (i = 0; i < M312_NCARS; i++)
                     sprintf((char *)M312_CAR(i) + 0xc, "%s", (char *)setup + 0x14 + i * 0x18);
-                G_S32(0x3fa28) = 0x1e; /* start the race */
+                G_S32(0x3fa28) = 0x1e; /* track screen */
                 G_U8(0x3f900) = 0;
             }
         }

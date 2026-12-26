@@ -17,12 +17,18 @@
 #include "net_uds.h"
 #include "sys.h"
 
-#define NPLAYERS G_S32(0x3e9b0)
-#define NCARS G_S32(0x3e9c8)
-#define MODE_CUR G_S32(0x3f9dc)
+#define NPLAYERS G_S32(0x3e9b0)   /* human players */
+#define NCARS G_S32(0x3e9c8)   /* cars in the race, computer drivers included */
+#define MODE_CUR G_S32(0x3f9dc)   /* selected game mode */
+/* What player i picked: car, colour, face ..., name[4] at +0x14. 0 is this console's player. */
 #define SETUP(i) ((uint8_t *)G(0x47544) + (i) * 0x18)
 #define CAR(i) ((uint8_t *)G(0x48ae0) + (i) * 0x678)
 
+/* Messages. Their structs are sent as they are in memory: every console runs the same build.
+ *   HELLO  client -> host   joined (only for the "... JOINED" notice)
+ *   READY  client -> host   has picked a car and started
+ *   START  host -> all      the race
+ *   ACK    client -> host   got START */
 enum { MSG_HELLO = 0x21, MSG_READY = 0x22, MSG_START = 0x23, MSG_ACK = 0x24 };
 
 /* options the host's race uses: difficulty, drive assist, laps, players only, pit stops */
@@ -34,11 +40,11 @@ typedef struct {
 } ReadyMsg;
 
 typedef struct {
-    uint8_t type, players, race, pad;
-    uint16_t nodes[NR_MAX_PLAYERS];
+    uint8_t type, players, race, pad;   /* race: counts up, so a resent START applies once */
+    uint16_t nodes[NR_MAX_PLAYERS];     /* UDS node of each player */
     uint32_t seed;
     int32_t mode, ncars, opts[5], track, weather;
-    int32_t trk[10], cars_a[11], cars_b[11];
+    int32_t trk[10], cars_a[11], cars_b[11]; /* the host's unlock flags */
     uint8_t setup[NR_MAX_PLAYERS][0x18];
 } StartMsg;
 
@@ -48,7 +54,7 @@ typedef struct {
 
 enum { PAGE_MAIN, PAGE_SCAN };
 
-static bool s_open;
+static bool s_open;   /* the panel */
 static int s_page, s_sel, s_scan_wait; /* s_scan_wait: frames until the (blocking) scan */
 static NetHostInfo s_hosts[4];
 static int s_nhosts;
@@ -56,15 +62,16 @@ static char s_host_name[32]; /* the race joined */
 
 static bool s_want, s_go;    /* this console started in the track browser / may race */
 static uint32_t s_ready_ms;  /* client: READY last sent */
-static uint8_t s_ready_setup[NET_MAX_PLAYERS + 1][0x18];
+static uint8_t s_ready_setup[NET_MAX_PLAYERS + 1][0x18];   /* host: each node's car, from READY */
 static bool s_ready[NET_MAX_PLAYERS + 1];
 static StartMsg s_start;      /* host: the race sent, resent until every client has it */
-static uint32_t s_acked, s_start_ms;
-static bool s_start_live;
-static uint8_t s_race, s_race_seen = 0xff;
+static uint32_t s_acked, s_start_ms;   /* host: nodes that have START; START last sent */
+static bool s_start_live;   /* host: START still being resent */
+static uint8_t s_race, s_race_seen = 0xff;   /* host: last race number; client: last one applied */
 static uint8_t s_own[0x18];   /* client: its own car, put back after the race */
 static bool s_own_saved;
 static int s_prev_state = -1;
+/* notice on the bottom screen, shown for 3 s */
 static char s_note[48];
 static uint32_t s_note_ms;
 
@@ -85,6 +92,7 @@ static uint32_t others(void) {
     return net_nodes() & ~(1u << net_my_node());
 }
 
+/* Leaves (or stops hosting) and forgets everything about the session. */
 static void leave(void) {
     if (net_active()) net_leave();
     ng_end_session();
@@ -94,12 +102,14 @@ static void leave(void) {
 
 /* ---------------------------------------------------------------- the race */
 
+/* Sets the game up for the race in `m`, on the host as well as on the clients. */
 static void apply_start(const StartMsg *m) {
     uint16_t me = net_my_node();
     int local = -1;
     for (int p = 0; p < m->players; p++)
         if (m->nodes[p] == me) local = p;
     if (local < 0) return;
+    /* SETUP(0) is about to become the host's car: keep this console's own for the menus. */
     if (local != 0 && !s_own_saved) {
         memcpy(s_own, SETUP(0), 0x18);
         s_own_saved = true;
@@ -158,6 +168,8 @@ static void host_start(void) {
     apply_start(m);
 }
 
+/* See net_game.h. `pressed` starts the wait; with a session the answer stays false until the
+ * START message (or, on the host, everybody's READY) is in. */
 bool ng_menu_start(bool pressed) {
     if (!net_active()) return pressed;
     if (pressed && !s_want) {
@@ -184,6 +196,8 @@ bool ng_menu_start(bool pressed) {
 
 /* ---------------------------------------------------------------- the network in the menus */
 
+/* Handles the lobby messages. UDS can lose packets, so READY and START are repeated until the
+ * other side is seen to have them. */
 static void poll_lobby(void) {
     uint8_t buf[NET_MAX_MSG];
     uint16_t from;
@@ -249,6 +263,7 @@ static void poll_lobby(void) {
 
 bool ng_panel_open(void) { return s_open && G_S32(0x3f848) == 4; }
 
+/* The panel's buttons; `down` are the keys pressed this tick. */
 static void panel_keys(uint32_t down) {
     if (down & KEY_SELECT) {
         s_open = !s_open;
@@ -270,7 +285,7 @@ static void panel_keys(uint32_t down) {
         if (down & KEY_B) s_open = false;
         if (down & KEY_A) {
             if (s_sel == 0) {
-                const uint8_t app[4] = {'P', 'X', 'R', 1};
+                const uint8_t app[4] = {'P', 'X', 'R', 1}; /* game tag and version */
                 if (net_host(app, sizeof app)) {
                     ng_end_session();
                     memset(s_ready, 0, sizeof s_ready);
@@ -282,7 +297,7 @@ static void panel_keys(uint32_t down) {
                 s_page = PAGE_SCAN;
                 s_sel = 0;
                 s_nhosts = 0;
-                s_scan_wait = 2;
+                s_scan_wait = 2;   /* draw "SEARCHING..." before the scan blocks */
             }
         }
     } else {
@@ -321,6 +336,7 @@ void ng_lobby_tick(void) {
         if (state == 4) s_go = false;
         s_prev_state = state;
     }
+    /* backed out of the track browser (screen 0x1e): not waiting for a race any more */
     if (state == 4 && G_S32(0x3fa24) != 0x1e && s_want && !s_go) s_want = false;
 
     if (state == 4) panel_keys(input_down());
@@ -328,6 +344,7 @@ void ng_lobby_tick(void) {
         s_nhosts = net_scan(s_hosts, 4);
         if (s_sel >= s_nhosts) s_sel = 0;
     }
+    /* in a race net_race.c reads the messages */
     if (net_active() && state != 5) poll_lobby();
 }
 
@@ -337,11 +354,14 @@ static void line(float y, const char *s, float sz, float r, float g, float b) {
     controls_text_center(y, s, sz, r, g, b);
 }
 
+/* One line of text along the bottom edge. */
 static void strip(const char *s) {
     gfxGL_OverlayRect(0, 222, 320, 18, 0.0f, 0.0f, 0.0f, 0.7f);
     line(227.0f, s, 8.0f, 1.0f, 0.85f, 0.2f);
 }
 
+/* One thing at a time, most important first: the panel, a stalled race, waiting for the start,
+ * a notice, the connection status. */
 bool ng_bottom_draw(void) {
     int state = G_S32(0x3f848);
     char t[64];

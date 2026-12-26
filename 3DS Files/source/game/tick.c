@@ -7,10 +7,12 @@
  *   1..5   nothing (states not used by the iOS build)
  *   6      menus (front end; sub-screen in G_S32(0x3fa24))
  *   7      race (pause menu, race-over detection, collisions, ranking, weather)
- *   8      race results / podium
- *   9      a stand-alone screen G_S32(0x3f844), back to the state in G_S32(0x3f850)
- * State 0 always ends with fn_0000a40c() (music selection); states 6, 7 and 8 only on the frame
- * they hand over to another state; state 9 calls it itself when leaving. */
+ *   8      results, standings and podium; also the track preview before a race
+ *   9      help page G_S32(0x3f844), back to the state in G_S32(0x3f850)
+ * State 0 always ends with fn_0000a40c() (next game state); states 6, 7 and 8 only on the frame
+ * they hand over to another state; state 9 calls it itself when leaving.
+ *
+ * The car fields, pit boxes and setup table are described at the top of m_2d550.c. */
 #include "ios.h"
 #include "controls.h"
 #include "net_game.h"
@@ -43,8 +45,8 @@ static void tick_strcpy(char *dst, const char *s, int size)
     dst[n] = 0;
 }
 
-/* Reset of the per-car fields done when a race is (re)started. Cars are 0x678 bytes at
- * 0x48ae0, G_S32(0x3e9c8) of them; 0x476c4 is the car order table. */
+/* Resets what cars carry from race to race: points and flag to 0, tyres and fuel full, and the
+ * race order (0x476c4) to the car numbers. */
 static void tick_reset_cars(void)
 {
     int n = G_S32(0x3e9c8);
@@ -81,6 +83,7 @@ static void tick_reset_cars(void)
 /* State 0: one-time boot. */
 static void tick_boot(void)
 {
+    /* engine, model system and sound */
     fn_00004028();
     fn_00038158();
     fn_00035fdc();
@@ -98,19 +101,21 @@ static void tick_boot(void)
     G_S32(0x3f870) = 0xf0;
     /* race recording buffers, see fn_00009dc0. The original reserves 12.8 MB of inputs and
      * 41.4 MB of car snapshots (200000 frames, ~55 min); the 3DS port keeps a 10-minute
-     * window (2.4 MB + 3.8 MB): REC_FRAMES / REC_CAR_STRIDE / REC_MAX_CARS below. */
+     * window (2.4 MB + 3.8 MB): REC_FRAMES / REC_CAR_STRIDE / REC_MAX_CARS above. */
     G_S32(0x3f994) = REC_INPUT_BYTES;
     G_PTR(0x5c174) = fn_000055f8(REC_INPUT_BYTES);
     G_S32(0x3f998) = REC_SNAP_BYTES;
     G_PTR(0x5c178) = fn_000055f8(REC_SNAP_BYTES);
     G_U8(0x3f990) = 0;
     G_S32(0x446e0) = 0;
+    /* fixed model slots: flags of the tracks, road tiles / ground, track objects */
     for (int i = 0; i < 10; i++)
         ((int *)G(0x4821c))[i] = i + 0xb4;
     for (int i = 0; i < 15; i++)
         ((int *)G(0x47770))[i] = i + 0xbe;
     for (int i = 0; i < 40; i++)
         ((int *)G(0x47454))[i] = i + 0xcd;
+    /* -1 = not loaded: car bodies, faces, logos, music, then engine, skid and siren sounds */
     memset(G(0x470a0), 0xff, 0x30);
     memset(G(0x47218), 0xff, 0x2c);
     memset(G(0x47258), 0xff, 0x30);
@@ -119,7 +124,7 @@ static void tick_boot(void)
     memset(G(0x46e88), 0xff, 0x14);
     memset(G(0x46e78), 0xff, 0x14);
     fn_00035df8();
-    /* language strings (char * globals) */
+    /* language strings (char * globals), by entry number in the language file */
     G_PTR(0x47df0) = (void *)fn_00035f88(1);
     G_PTR(0x47df4) = (void *)fn_00035f88(2);
     G_PTR(0x47d60) = (void *)fn_00035f88(3);
@@ -227,7 +232,8 @@ static void tick_boot(void)
     G_PTR(0x47d10) = (void *)"Start Demo";
     G_PTR(0x47d14) = (void *)"Wii Menu";
     G_PTR(0x47d0c) = (void *)"Play Again";
-    /* fixed-size string tables (strcpy targets overlap as in the original) */
+    /* fixed-size string tables (strcpy targets overlap as in the original). Character names, 20 x
+     * 4 chars: */
     tick_strcpy((char *)G(0x47180), fn_00035f88(119), 0x50);
     tick_strcpy((char *)G(0x47180) + 0x4, fn_00035f88(120), 0x4c);
     tick_strcpy((char *)G(0x47180) + 0x8, fn_00035f88(121), 0x48);
@@ -248,6 +254,7 @@ static void tick_boot(void)
     tick_strcpy((char *)G(0x47180) + 0x44, fn_00035f88(136), 0xc);
     tick_strcpy((char *)G(0x47180) + 0x48, fn_00035f88(137), 0x8);
     tick_strcpy((char *)G(0x47180) + 0x4c, fn_00035f88(138), 0x4);
+    /* music artists, 7 x 32 */
     tick_strcpy((char *)G(0x43600), fn_00035f88(149), 0xe0);
     tick_strcpy((char *)G(0x43600) + 0x20, fn_00035f88(150), 0xc0);
     tick_strcpy((char *)G(0x43600) + 0x40, fn_00035f88(151), 0xa0);
@@ -255,6 +262,7 @@ static void tick_boot(void)
     tick_strcpy((char *)G(0x43600) + 0x80, fn_00035f88(153), 0x60);
     tick_strcpy((char *)G(0x43600) + 0xa0, fn_00035f88(154), 0x40);
     tick_strcpy((char *)G(0x43600) + 0xc0, fn_00035f88(155), 0x20);
+    /* song titles, 7 x 32 */
     tick_strcpy((char *)G(0x44200), fn_00035f88(159), 0xe0);
     tick_strcpy((char *)G(0x44200) + 0x20, fn_00035f88(160), 0xc0);
     tick_strcpy((char *)G(0x44200) + 0x40, fn_00035f88(161), 0xa0);
@@ -262,6 +270,7 @@ static void tick_boot(void)
     tick_strcpy((char *)G(0x44200) + 0x80, fn_00035f88(163), 0x60);
     tick_strcpy((char *)G(0x44200) + 0xa0, fn_00035f88(164), 0x40);
     tick_strcpy((char *)G(0x44200) + 0xc0, fn_00035f88(165), 0x20);
+    /* track names, 10 x 16 */
     tick_strcpy((char *)G(0x47900), fn_00035f88(169), 0xa0);
     tick_strcpy((char *)G(0x47900) + 0x10, fn_00035f88(170), 0x90);
     tick_strcpy((char *)G(0x47900) + 0x20, fn_00035f88(171), 0x80);
@@ -272,6 +281,7 @@ static void tick_boot(void)
     tick_strcpy((char *)G(0x47900) + 0x70, fn_00035f88(176), 0x30);
     tick_strcpy((char *)G(0x47900) + 0x80, fn_00035f88(177), 0x20);
     tick_strcpy((char *)G(0x47900) + 0x90, fn_00035f88(178), 0x10);
+    /* car names, 11 x 16 */
     tick_strcpy((char *)G(0x47300), fn_00035f88(189), 0xb0);
     tick_strcpy((char *)G(0x47300) + 0x10, fn_00035f88(190), 0xa0);
     tick_strcpy((char *)G(0x47300) + 0x20, fn_00035f88(191), 0x90);
@@ -288,6 +298,8 @@ static void tick_boot(void)
     G_U8(0x3fab8) = 1;
     G_U8(0x3f91c) = 0;
     fn_00011dbc();
+    /* first screen: the title, with the attract race (0x3f928) loading behind it. Its cars are
+     * chosen while there are 0 human players, so all of them are AI */
     G_S32(0x3fa28) = 4;
     G_S32(0x3fa24) = 4;
     G_U8(0x3f928) = 1;
@@ -303,11 +315,12 @@ static void tick_boot(void)
 /* Music handle of the current track (index G_S32(0x3e9ec), -1 when none). */
 #define TICK_MUSIC() (((int *)G(0x46e50))[G_S32(0x3e9ec)])
 
-/* State 6: front-end menus. Returns false when the tick must return without the music
- * update (fn_0000a40c). */
+/* State 6: front-end menus. Returns false while the menus stay, true when the race can start (the
+ * caller then calls fn_0000a40c). */
 static bool tick_menus(void)
 {
     int sub = G_S32(0x3fa24);
+    /* menu music; the title screen (4) leaves the volume alone */
     if (G_S32(0x3f8e8) < 400 && (sub == 5 || sub == 0x1e)) {
         fn_000302d0(TICK_MUSIC(), 12000);
     } else {
@@ -318,6 +331,7 @@ static bool tick_menus(void)
     }
     fn_00009dc0(0);
     if ((fn_00004540() & 0xff) == 0) {
+        /* Hot Pursuit: lights of the police cars */
         if (G_S32(0x3f9dc) == G_S32(0x3ebe4)) {
             float a = G_F32(0x3f9a8) + 10.0f;
             if (a > 360.0f)
@@ -326,12 +340,13 @@ static bool tick_menus(void)
         }
         fn_0003485c();
         fn_00034a98();
-        if (G_S32(0x3fa24) == 4) {
+        if (G_S32(0x3fa24) == 4) { /* title: start the attract race after about 10 s */
             if (G_S32(0x3f088) > 0x157b)
                 G_S32(0x3f874) = 1;
             else
                 G_S32(0x3f088) += 5;
         }
+        /* the car on show runs like in a race, with the real time as race clock */
         G_U8(0x3f8f8) = 1;
         G_F32(0x3f8ec) = (float)fn_00004208();
         fn_00030bf4();
@@ -370,6 +385,7 @@ static bool tick_menus(void)
                 G_S32(0x3fa08) = G_S32(0x3fa0c);
                 fn_000209e8();
                 sub = G_S32(0x3fa24);
+                /* car and colour screen: put the cursors on the player's current choice */
                 if ((unsigned)(sub - 0x14) < 2) {
                     uint8_t *e = (uint8_t *)G(0x47544) + G_S32(0x3fa08) * 0x18;
                     G_S32(0x3f9fc) = AT_S32(e, 0) - 1;
@@ -410,7 +426,7 @@ static bool tick_menus(void)
                             if (!(G_F32(0x3fa1c) > 0.0f))
                                 G_F32(0x3fa1c) = 0.0f;
                         } else {
-                            /* switch the player car's colours to the new selection */
+                            /* faded out: show the body, face and logo of the chosen car */
                             G_S32(0x3fa00) = cur;
                             G_S32(0x48ae0) = ((int *)G(0x470a0))[cur + 1];
                             G_S32(0x48ae4) = ((int *)G(0x47218))[cur + 1];
@@ -426,7 +442,7 @@ static bool tick_menus(void)
                 } else {
                     G_S32(0x3fa20) = 0;
                     if ((unsigned)(sub - 10) < 2) {
-                        /* attract mode: cycle the selection every 200 frames */
+                        /* main menu: show the next car every 200 ticks */
                         cur++;
                         if (cur > 10)
                             cur = 0;
@@ -438,6 +454,7 @@ static bool tick_menus(void)
                     }
                 }
             }
+            /* 0x5c568: camera mode of view 0; each group of screens has its own menu input */
             if ((unsigned)(sub - 10) < 3 || sub == 0x19) {
                 G_S32(0x5c568) = 6;
                 fn_00030318();
@@ -457,6 +474,7 @@ static bool tick_menus(void)
         }
 
         fn_0002c2d8(0);
+        /* not on the title screens: car 0 stands on its wheels at the origin */
         if ((unsigned)(G_S32(0x3fa24) - 4) >= 2) {
             TICK_CAR_PHYSICS(0);
             fn_0000cc3c();
@@ -480,6 +498,8 @@ static bool tick_menus(void)
     fn_00020f08();
     if (!(G_U8(0x3fedc) & 1))
         return false;
+    /* start a new series: 5 races, only 1 in Single Race and the demo. No track (0x47744) or
+     * weather (0x48274) has been used yet */
     G_S32(0x3e9cc) = 5;
     if (G_S32(0x3f9dc) == G_S32(0x3ebe8))
         G_S32(0x3e9cc) = 1;
@@ -500,7 +520,7 @@ static bool tick_menus(void)
 
 #define FP(p, o) ((float *)((uint8_t *)(p) + (o)))   /* float vector inside a struct */
 
-/* fn_00035450 is declared as (int, int) but reads two more floats (s0/s1, stereo levels). */
+/* fn_00035450 with its two stereo levels: a right, b left. */
 typedef void (*tick_engine_snd_fn)(int car, int player, float a, float b);
 static void tick_engine_snd(int car, int player, float a, float b)
 {
@@ -575,10 +595,12 @@ static void tick_race_scenery(void)
 }
 
 /* Race-over detection (asm 0x79c2..0x80c6). Sets G_U8(0x3f8d4) (race over) and, when the race
- * ends, records every car's result with fn_0003517c. Game modes (G_S32(0x3f9dc)):
- * G_S32(0x3ebe0)=1 chase (one target car G_S32(0x3f9b0)), G_S32(0x3ebe4)=2 tag (points in
- * +0x114, out at G_S32(0x3e9d8)), G_S32(0x3ebe8)=3 / G_S32(0x3f9d8) time limited,
- * G_S32(0x3ebec)=4 race of the human players. */
+ * ends, adds every car's points with fn_0003517c. 0x3e9dc is the time limit in ms. By mode
+ * (G_S32(0x3f9dc)):
+ *   G_S32(0x3ebe0) = 1 Capture the Flag: time up, or the carrier has passed every checkpoint
+ *   G_S32(0x3ebe4) = 2 Hot Pursuit: time up, or every criminal busted or escaped
+ *   G_S32(0x3ebe8) = 3 Single Race and G_S32(0x3f9d8) Championship: all human players finished
+ *   G_S32(0x3ebec) = 4 Time Trial: all human players out of time */
 static void tick_race_end_check(void)
 {
     int mode = G_S32(0x3f9dc);
@@ -587,7 +609,7 @@ static void tick_race_end_check(void)
     if (!(G_U8(0x3f8f8) & 1)) {
         int t = G_S32(0x3f8e4);
         if (t < 450 && (t > 400 || (G_U8(0x3f928) & 1)))
-            G_U8(0x3f8f8) = 1;   /* start counting: the countdown is over */
+            G_U8(0x3f8f8) = 1;   /* the countdown is over (the attract race has none) */
         else
             return;
     }
@@ -595,7 +617,9 @@ static void tick_race_end_check(void)
         return;
 
     if (mode == G_S32(0x3ebe4)) {
-        /* tag: a runner is out when too far from every chaser, or when tagged too often */
+        /* Hot Pursuit: a criminal escapes when over 4 tiles from every police car. It is busted
+         * at the damage limit or after driving backwards past two checkpoints. 0x3f9c0 / 0x3f9c4
+         * count both */
         for (int i = 0; i < G_S32(0x3e9c8); i++) {
             uint8_t *c = CAR(i);
             if (AT_S32(c, 0xf4) != 0 || AT_S32(c, 0x10c) == 0)
@@ -627,6 +651,7 @@ static void tick_race_end_check(void)
                 G_S32(0x3f9c4)++;
             }
         }
+        /* 0x3f9b8: no criminal left */
         if (!(G_U8(0x3f9b8) & 1)) {
             int all = 1;
             for (int i = 0; i < G_S32(0x3e9c8); i++)
@@ -636,6 +661,7 @@ static void tick_race_end_check(void)
         }
         if (!(G_U8(0x3f9bc) & 1) && G_F32(0x3f8ec) > (float)G_S32(0x3e9dc))
             G_U8(0x3f9bc) = 1;   /* time is up */
+        /* end of the race for the others: police cars get their points here */
         for (int i = 0; i < G_S32(0x3e9c8); i++) {
             uint8_t *c = CAR(i);
             if (AT_S32(c, 0xf4) != 0)
@@ -689,6 +715,7 @@ static void tick_race_end_check(void)
             }
         }
         if (mode == ebe0) {
+            /* time up: 5 points for the carrier */
             float lim = (float)G_S32(0x3e9dc);
             float t = G_F32(0x3f8ec);
             if (t > lim) {
@@ -703,7 +730,8 @@ static void tick_race_end_check(void)
             }
             int nl = G_S32(0x3f948);
             if (nl >= 2) {
-                /* all checkpoints 1..nl-1 passed? */
+                /* the race ends early once the carrier has passed all checkpoints 1..nl-1; the
+                 * seconds left are extra points */
                 int all = 1;
                 for (int k = 1; k < nl; k++)
                     all = all ? ((int *)G(0x45e38))[k] != 0 : 0;
@@ -722,6 +750,7 @@ static void tick_race_end_check(void)
     }
 
 resolve:
+    /* the attract race ends after a lap, or when ok is pressed (0x5c208) */
     if (done || timeout)
         end = 1;
     else if (!(G_U8(0x3f928) & 1))
@@ -735,10 +764,12 @@ set_end:
     G_U8(0x3f8d4) = (uint8_t)end;
     if ((G_U8(0x3f928) & 1) && (AT_S32(CAR(0), 0x8c) > 0 || G_U8(0x5c208) != 0)) {
         G_U8(0x3f8d4) = 1;
+        /* fade out at once */
         G_S32(0x3fee8) = 300;
     } else if (!end) {
         return;
     }
+    /* Hot Pursuit has given its points above; cars that did not finish count by their place */
     if (G_S32(0x3f9dc) != G_S32(0x3ebe4)) {
         for (int i = 0; i < G_S32(0x3e9c8); i++) {
             int place = AT_S32(CAR(i), 0xf4);
@@ -749,8 +780,9 @@ set_end:
     }
 }
 
-/* Car-to-car collisions (asm 0x8228..0x890e): push apart, exchange velocities, steering kick,
- * crash sound, plus the chase/tag rules applied on contact. */
+/* Runs the physics of every car, then its collisions with the cars after it (asm 0x8228..0x890e):
+ * push apart, exchange velocities, steering kick, crash sound, plus the contact rules of Capture
+ * the Flag and Hot Pursuit. */
 static void tick_race_collisions(void)
 {
     for (int i = 0; i < G_S32(0x3e9c8); i++) {
@@ -791,7 +823,7 @@ static void tick_race_collisions(void)
                 fn_000360bc(G_S32(0x3ebd8));
             }
 
-            /* steering kick from the side of the impact (+0x70: car cannot be moved) */
+            /* steering kick from the side of the impact (+0x70: in a pit stop, cannot be moved) */
             fn_00037c28(nn, tmp, e);
             if (AT_S32(cj, 0x70) == 0)
                 AT_F32(cj, 0x24c) -= (dv + 0.02f) * e[1] / (AT_F32(cj, 0x254) / 10.0f + 20.0f);
@@ -832,7 +864,9 @@ static void tick_race_collisions(void)
 
             int mode = G_S32(0x3f9dc);
             if (mode == G_S32(0x3ebe0)) {
-                /* chase: hitting the target car G_S32(0x3f9b0) */
+                /* Capture the Flag: the flag goes to the other car if that one was behind or the
+                 * carrier (nearly) stands still. The previous carrier 0x3f9b4 cannot take it back
+                 * until 0x3f9ac has run down (30 ticks without contact) */
                 int target = G_S32(0x3f9b0);
                 if (i == target && G_S32(0x3f9d0) > j) {
                     if ((G_S32(0x3f9ac) < 1 || j != G_S32(0x3f9b4)) &&
@@ -850,8 +884,10 @@ static void tick_race_collisions(void)
             if (mode != G_S32(0x3ebe4) || AT_S32(ci, 0xec) != 0)
                 continue;
 
-            /* tag: +0x108 chaser, +0x10c runner, +0x114 tag points, +0xec tag cooldown,
-             * +0x118 last tagger, +0x11c score */
+            /* Hot Pursuit: +0x108 police, +0x10c criminal, +0x114 damage, +0xec cooldown, +0x118
+             * last car hit, +0x11c score. The damage dealt is also the police car's score.
+             * `soft`: the police car was in front and the criminal moving, so it does not count
+             * as a ram */
             bool try_a;
             if (AT_S32(ci, 0x108) != 0 && AT_S32(cj, 0x10c) != 0) {
                 try_a = true;
@@ -861,7 +897,7 @@ static void tick_race_collisions(void)
                 try_a = AT_S32(ci, 0x108) != 0;
             }
             if (try_a) {
-                /* i (chaser) tags j */
+                /* police car i hits j */
                 bool soft = false;
                 if (!(AT_S32(ci, 0x9c) > AT_S32(cj, 0x9c)))
                     soft = AT_F32(cj, 0x254) >= 1.0f;
@@ -880,7 +916,7 @@ static void tick_race_collisions(void)
                 }
             }
             if (AT_S32(cj, 0x108) != 0) {
-                /* j (chaser) tags i */
+                /* police car j hits i */
                 bool soft = false;
                 if (!(AT_S32(cj, 0x9c) > AT_S32(ci, 0x9c)))
                     soft = AT_F32(ci, 0x254) >= 1.0f;
@@ -902,15 +938,15 @@ static void tick_race_collisions(void)
     }
 }
 
-/* Race positions (asm 0x8918..0x8cd2): +0x9c place (1-based), order table 0x476c4,
- * G_S32(0x3f9d4) = car the camera/arrow points at. */
+/* Race positions (asm 0x8918..0x8cd2): +0x9c place (1-based), order table 0x476c4, G_S32(0x3f9d4)
+ * = car the arrow and the chasing AI go for. */
 static void tick_race_ranking(void)
 {
     int mode = G_S32(0x3f9dc);
     int ebe0 = G_S32(0x3ebe0), ebe4 = G_S32(0x3ebe4);
 
     if (mode == ebe0) {
-        /* chase: score table 0x47704 sorted by +0x11c */
+        /* Capture the Flag: score table 0x47704 sorted by +0x11c */
         int n = G_S32(0x3e9ac);
         for (int p = 0; p < n; p++) {
             int s = AT_S32(CAR(p), 0x11c), r = 0;
@@ -934,6 +970,7 @@ static void tick_race_ranking(void)
     for (int k = 0; k < count; k++) {
         uint8_t *ck = CAR(k);
         int nl = G_S32(0x3f948);
+        /* progress in checkpoints; one more on a crossing tile, which is not a checkpoint itself */
         int pk = nl * AT_S32(ck, 0x90) + AT_S32(ck, 0x84) + ((unsigned)(AT_S32(ck, 0x64) - 7) < 2);
         int seg = AT_S32(ck, 0x84);
         int rank = 0;
@@ -954,6 +991,7 @@ static void tick_race_ranking(void)
                 mid[2] = (pts[seg * 2 + 1] * 812.0f + pts[nseg * 2 + 1] * 812.0f) * 0.5f;
                 float dk = fn_00037fa4(FP(ck, 0x2b0), mid);
                 float dm = fn_00037fa4(FP(cm, 0x2b0), mid);
+                /* the criminal or flag carrier wins a close tie */
                 if (AT_S32(ck, 0x10c) != 0)
                     dk += -30.0f;
                 else if (G_S32(0x3f9dc) == G_S32(0x3ebe0) && AT_S32(ck, 0x104) != 0)
@@ -973,7 +1011,7 @@ static void tick_race_ranking(void)
 
     mode = G_S32(0x3f9dc);
     if (mode == G_S32(0x3ebe4)) {
-        /* tag: point at the best placed runner still in the game */
+        /* Hot Pursuit: point at the best placed criminal not yet wrecked */
         int n = G_S32(0x3e9c8);
         for (int r = 0; r < n; r++) {
             int c = ((int *)G(0x476c4))[r];
@@ -987,7 +1025,7 @@ static void tick_race_ranking(void)
     }
 }
 
-/* Engine sounds and the tag-mode chaser sirens (asm 0x8cf4..0x8eec). */
+/* Engine sounds and the police sirens of Hot Pursuit (asm 0x8cf4..0x8eec). */
 static void tick_race_sound(void)
 {
     if (!(G_U8(0x3f9e0) & 1)) {
@@ -1017,6 +1055,7 @@ static void tick_race_sound(void)
     }
 
     if (G_S32(0x3f9dc) == G_S32(0x3ebe4)) {
+        /* one siren per player: the first police car in its list 0x46ea0 (16 cars per player) */
         for (int p = 0; p < G_S32(0x3e9b0); p++) {
             const int *cars = (const int *)G(0x46ea0) + p * 16;
             int snd = ((int *)G(0x46e78))[p];
@@ -1035,18 +1074,18 @@ static void tick_race_sound(void)
     }
 }
 
-/* Particle effects (35 entries of 0x48 bytes from 0x5c160+0x5a4): +0x5a4 y, +0x5b0 base y,
- * +0x5c0 x drift, +0x5c4..+0x5cc scale, +0x5d0 age (-1 = free), +0x5d4 size, +0x5d8 type
- * (0x7e smoke, 0x85 splash), +0x5e4 alpha. */
+/* Particle effects (35 entries of 0x48 bytes from 0x5c160+0x5a0): +0x5a4 y, +0x5b0 base y, +0x5c0
+ * rotation, +0x5c4..+0x5cc scale, +0x5d0 age (-1 = free), +0x5d4 size, +0x5d8 type (0x7e smoke,
+ * 0x85 spray), +0x5e4 alpha. */
 static void tick_race_effects(void)
 {
-    float a = G_F32(0x3ea18);   /* rain / snow intensities of the weather below */
+    float a = G_F32(0x3ea18);   /* snow and rain strength, see the weather below */
     float b = G_F32(0x3ea0c);
     for (int k = 0; k < 35; k++) {
         uint8_t *e = (uint8_t *)G(0x5c160) + k * 0x48;
         int type = AT_S32(e, 0x5d8);
         int alpha;
-        if (type == 0x85) {
+        if (type == 0x85) { /* spray: rises and falls in 18 ticks */
             float t = AT_F32(e, 0x5d0);
             if (!(t > -1.0f))
                 continue;
@@ -1065,7 +1104,7 @@ static void tick_race_effects(void)
                 alpha = (int)(a * 10.0f + b + 50.0f + t * -0.5f);
             else
                 alpha = (int)(t * -5.0f + 200.0f);
-        } else if (type == 0x7e) {
+        } else if (type == 0x7e) { /* smoke: grows, turns and fades in 150 ticks */
             float t = AT_F32(e, 0x5d0);
             if (!(t > -1.0f))
                 continue;
@@ -1091,8 +1130,9 @@ static void tick_race_effects(void)
     }
 }
 
-/* Weather of the track (G_S32(0x3f8b8)): each kind ramps an intensity between 0 and its maximum,
- * holds it for a while (counter), then ramps back. */
+/* Weather of the track (G_S32(0x3f8b8)): 1 night, 2 fog, 3 thunderstorm, 4 snow. Each kind ramps
+ * a strength between 0 and its maximum, holds it for a while (counter), then ramps back. cnt /
+ * val / step: addresses of the counter, the strength and the change per tick. */
 static void tick_weather_ramp(int cnt, int val, int step, float max, float up, float down)
 {
     if (G_S32(cnt) >= 1) {
@@ -1112,11 +1152,13 @@ static void tick_weather_ramp(int cnt, int val, int step, float max, float up, f
     }
 }
 
+/* One tick of the weather chosen for this race. */
 static void tick_race_weather(void)
 {
     switch (G_S32(0x3f8b8)) {
     case 1: {
-        /* fog: 0x3ea00 density, fog start 0x47f94 / 0x47254 */
+        /* night: 0x3ea00 darkness 0..9, held for 4200 ticks. 0x47f94 / 0x47254: extent of the
+         * light and shadow projection box, larger in the dark */
         float v;
         if (G_S32(0x3e9fc) >= 1) {
             G_S32(0x3e9fc)--;
@@ -1169,17 +1211,20 @@ static void tick_race_weather(void)
     }
 }
 
-/* Viewports and the slots of the race HUD/minimap (asm 0x80c8..0x8220). */
+/* Camera modes of the 4 views (0x5c568 + n * 0x80), number of views (0x3e9c0) and the pit boxes
+ * (asm 0x80c8..0x8220). */
 static void tick_race_views(void)
 {
     int np;
-    if (G_U8(0x3f98c)) {
+    if (G_U8(0x3f98c)) { /* replay: trackside cameras */
         G_S32(0x5c568) = 4;
         G_S32(0x5c5e8) = 4;
         G_S32(0x5c668) = 4;
         G_S32(0x5c6e8) = 4;
     }
     np = G_S32(0x3e9b0);
+    /* the attract race and a fourth view without a player use the trackside camera; with one
+     * player the second view is the rear-view mirror (mode 8) */
     if (G_U8(0x3f928) & 1) {
         G_S32(0x5c568) = 4;
         G_S32(0x3e9c0) = np == 1 ? 2 : (np >= 3 ? 4 : np);
@@ -1195,7 +1240,8 @@ static void tick_race_views(void)
     }
 
     if (G_S32(0x3f8e0) != 0) {
-        /* free the 4 slots (0x44590+0x14, 0x34 bytes each) no car refers to */
+        /* free the pit boxes no car stands on: 0x44590 + 0x14 car allowed in, + 4 car being
+         * serviced, + 8 car that reserved it */
         int n = G_S32(0x3e9c8);
         uint8_t *s = (uint8_t *)G(0x44590) + 0x14;
         for (int k = 0; k < 4; k++, s += 0x34) {
@@ -1216,7 +1262,8 @@ static void tick_race_views(void)
 /* One frame of the running race (asm 0x73a8..0x94c4). */
 static void tick_race_frame(void)
 {
-    /* top speed drifts between 1600 and 3000 (G_S32(0x3e920): something slows the game) */
+    /* far draw distance: grows back to 3000, or shrinks to 1600 while 0x3e920 is set (the game
+     * running slow; never set in the port) */
     float spd = G_F32(0x3e9c4);
     if (G_S32(0x3e920) != 0) {
         if (spd > 1600.0f)
@@ -1225,6 +1272,7 @@ static void tick_race_frame(void)
         G_F32(0x3e9c4) = spd + spd / 200.0f;
     }
 
+    /* the same random numbers every time for a given frame, so a replay repeats the race */
     int seed = G_S32(0x3f988) + 1;
     if (seed > 0x30cbf)
         seed = 0x30cbf;
@@ -1234,7 +1282,8 @@ static void tick_race_frame(void)
     G_F32(0x3f8ec) = (float)(G_S32(0x3f8e4)++) * 16.5f;   /* race clock in ms */
     fn_0003485c();
 
-    /* every 180 frames: read back the pixel under the touch point (white = HUD button) */
+    /* every 180 frames: read back the pixel at the sun's screen position (0x5c55c). If it is a
+     * light grey the sun is not hidden and 0x5c57c lets its glare fade in */
     int a = G_S32(0x5c16c);
     G_S32(0x5c16c) = a + 2;
     if (a + 2 > 360) {
@@ -1264,7 +1313,7 @@ static void tick_race_frame(void)
     tick_race_scenery();
 
     if (G_S32(0x3f9dc) == G_S32(0x3ebe0)) {
-        /* chase: the target car's beacon */
+        /* Capture the Flag: the flag waves (0x3f9a0 angle, 0x3f9a4 size) faster at speed */
         int target = G_S32(0x3f9b0);
         uint8_t *c = CAR(target);   /* may be car -1: only the address is formed then */
         float v = AT_F32(c, 0x254);
@@ -1275,13 +1324,15 @@ static void tick_race_frame(void)
         G_F32(0x3f9a4) = 10.0f / (v / 10.0f + 1.0f) + 2.0f;
         if (G_S32(0x3f9ac) >= 1)
             G_S32(0x3f9ac)--;
+        /* nobody has it: the flag lies at 0x47244 until a car gets close */
         if (target == -1) {
             for (int j = 0; j < G_S32(0x3e9ac); j++)
                 if (fn_00037fa4(FP(CAR(j), 0x2bc), (float *)G(0x47244)) < 100.0f)
-                    fn_00010d70(j, 1, -1);   /* picked up the target marker */
+                    fn_00010d70(j, 1, -1);   /* picked up the flag */
         }
     }
     fn_00034a98();
+    /* police lights */
     float rot = G_F32(0x3f9a8) + 10.0f;
     if (rot > 360.0f)
         rot += -360.0f;
@@ -1302,7 +1353,8 @@ static void tick_race_frame(void)
     tick_race_weather();
 
     if (G_S32(0x3f988) >= 0x30c15 && G_U8(0x3f98c) != 0)
-        G_U8(0x3f8d4) = 1;   /* demo/attract race: stop after ~200000 frames */
+        /* replay: stop at the end of the original's 200000-frame recording */
+        G_U8(0x3f8d4) = 1;
     if (G_U8(0x3f8d4) & 1) {
         /* race over: wait 300 frames, fade out, then leave */
         int t = ++G_S32(0x3fee8);
@@ -1326,7 +1378,7 @@ static void tick_race_pause(void)
         return;
     uint8_t flag = G_U8(0x3f810);
     int e9cc = G_S32(0x3e9cc);
-    uint8_t demo = G_U8(0x3f98c);
+    uint8_t demo = G_U8(0x3f98c); /* a replay: quitting it does not end the series */
     for (int p = 0; p < np; p++) {
         const uint8_t *in = ng_pad(p) + 0xa9; /* 3DS: was 0x5c160 + 0xa9 + p*0x24 */
         if (in[0] != 0 && !(flag & 1)) {
@@ -1351,12 +1403,14 @@ static void tick_race_pause(void)
     G_U8(0x3f810) = flag;
 }
 
-/* Leaving the race (G_U8(0x3fee4) set): stop the sounds and go to the results. */
+/* Leaving the race (G_U8(0x3fee4) set): stop the sounds, sort the cars by finishing place and set
+ * up the results screen. */
 static void tick_race_leave(void)
 {
     memset(G(0x45e38), 0, 0x3fc);
     G_U8(0x3fab4) = 0;
     G_U8(0x3f990) = 0;
+    /* three or more players use another font in the race: load the normal one again */
     if (G_S32(0x3e9b0) >= 3)
         fn_0000ff60(0x97, "/pics/font_3_b.png", 0);
     for (int k = 0; k < 4; k++) {
@@ -1370,9 +1424,11 @@ static void tick_race_leave(void)
     for (int i = 0; i < n; i++)
         ((int *)G(0x476c4))[AT_S32(CAR(i), 0xf4) - 1] = i;   /* order by finishing place */
 
+    /* 0x3f890: offer the replay (not after quitting) */
     G_U8(0x3f890) = !(G_U8(0x3f9e4) & 1);
     G_U8(0x3f908) = 0;
     int race = G_S32(0x3f8b4);
+    /* a replay (state 8) does not count as a race of the series */
     if (G_S32(0x3f848) != 8)
         G_S32(0x3f8b4) = ++race;
     int last = race >= G_S32(0x3e9cc);   /* championship finished */
@@ -1381,6 +1437,7 @@ static void tick_race_leave(void)
     G_S32(0x3fac4) = last ? !(G_U8(0x3f9e4) & 1) : 0;
     G_U8(0x3f81c) = 0;
     fn_000209e8();
+    /* the attract race: no podium, no race counted, load the front-end assets again */
     if (G_S32(0x3f848) == 2) {
         G_S32(0x3fac4) = 0;
         G_S32(0x3f8b4) = 0;
@@ -1388,7 +1445,7 @@ static void tick_race_leave(void)
     }
 }
 
-/* State 7: the race. Returns false when the tick must return without the music update. */
+/* State 7: the race. Returns false while it goes on, true when it has been left. */
 static bool tick_race(void)
 {
     int target = (G_S32(0x3e9e0) == 0 && !(G_U8(0x3f928) & 1)) ? 0 : 13000;
@@ -1412,7 +1469,8 @@ static bool tick_race(void)
 }
 
 /* ---------------------------------------------------------------------------------------------
- * State 8: race results / podium. The camera (0x3fa34, 0x3fa38) glides toward the target
+ * State 8: results, standings, podium and the track preview. The world map view (0x3fa34,
+ * 0x3fa38) glides from its start (0x3fa3c, 0x3fa40) toward the chosen track
  * (0x4710c, 0x47110), bobbing; leaving fades the music out.
  * --------------------------------------------------------------------------------------------- */
 static bool tick_results(void)
@@ -1469,13 +1527,14 @@ static bool tick_results(void)
             }
         }
 
+        /* camera: 11 podium, 10 standings, 7 track preview */
         if (G_S32(0x3fac4) != 0)
             G_S32(0x5c568) = 11;
         else
             G_S32(0x5c568) = G_U8(0x3fabc) ? 10 : 7;
         fn_0002c2d8(0);
         fn_0002bf2c();
-        if (!(G_U8(0x4776c) & 1) && (G_U8(0x3f904) & 1)) {
+        if (!(G_U8(0x4776c) & 1) && (G_U8(0x3f904) & 1)) { /* once: settle car 0 on its wheels */
             G_U8(0x4776c) = 1;
             TICK_CAR_PHYSICS(0);
             fn_0000cc3c();
@@ -1484,7 +1543,8 @@ static bool tick_results(void)
         fn_00030bf4();
         fn_00030318();
 
-        /* leave the results: fade out (0x3f8f0 -> 0x3f8f4) */
+        /* leave (fade out 0x3f8f0 -> 0x3f8f4): ok on an unlocked track, the attract race, a
+         * requested replay, or no standings to show */
         if ((G_U8(0x3f898) & 1) && !(G_U8(0x3fee0) & 1)) {
             if (((int *)G(0x481f4))[G_S32(0x3f8b0)] != 0 && (G_U8(0x3fa74) & 1)) {
                 G_S32(0x3f8f0) = 0;
@@ -1525,8 +1585,8 @@ static bool tick_results(void)
     return true;
 }
 
-/* State 9: a stand-alone screen G_S32(0x3f844) (left/right pages through the screens);
- * leaving returns to the state saved in G_S32(0x3f850). */
+/* State 9: help page G_S32(0x3f844) (ok / back turn the pages); leaving with pause returns to the
+ * states saved in G_S32(0x3f850) and G_S32(0x3f84c). */
 static void tick_screen(void)
 {
     fn_00009dc0(0);
@@ -1608,6 +1668,8 @@ void fn_00005ac4(int render)
  * Replay (G_S32(0x3f984) == 1) reads both back.
  * --------------------------------------------------------------------------------------------- */
 
+/* Buttons that work the same in a race and in its replay: pause, quit, resume and the arrows. b:
+ * fn_0002bf68 bits. */
 static void tick_unpack_race_keys(uint8_t *in, unsigned b)
 {
     in[0xa6] = (b >> 15) & 1;
@@ -1634,6 +1696,8 @@ void fn_00009dc0(int pl)
         tick_fill_pad(pl, k, b, tick_steer());
         return;
     }
+    /* replay: the live buttons still work the menus and the pause; the driving comes from the
+     * buffer */
     in[0x82] = (k >> 15) & 1;
     in[0x7c] = (k >> 4) & 1;
     in[0x7d] = (k >> 12) & 1;
@@ -1664,6 +1728,8 @@ void fn_00009dc0(int pl)
         in[0xa8] = (w >> 8) & 1;
         tick_unpack_race_keys(in, (unsigned)fn_0002bf68(pl));
         frame = G_S32(0x3f988);
+        /* every 128 frames put all cars back to the recorded state, so small errors cannot add
+         * up */
         if ((frame & 0x7f) == 0 && frame < REC_FRAMES) {
             int n = G_S32(0x3e9c8);
             if (n > REC_MAX_CARS)

@@ -37,7 +37,7 @@ enum { PAGE_OPTIONS, PAGE_CONTROLS, PAGE_3D };
 enum { C_STEER, C_SENS, C_DZ, C_TILT, C_GAS, C_BRAKE, C_NITRO, C_RESET, C_ROWS };
 enum { D_DEPTH, D_POP, D_TILT, D_HUD, D_ROWS };
 
-static int s_page;
+static int s_page;        /* PAGE_* on screen; PAGE_OPTIONS is the game's own */
 static bool s_reset_done; /* "Reset Controls: Done" until the cursor moves */
 
 void optm_load(void) {
@@ -62,12 +62,14 @@ static const char *const k_depth_names[] = {"Very Low", "Low", "Normal", "High",
 static const char *const k_pop_names[] = {"Low", "Normal", "High"};
 #define NDEPTHS (int)(sizeof k_depths / sizeof k_depths[0])
 
+/* Index of the depth step that `pct` belongs to. */
 static int depth_index(int pct) {
     for (int i = 0; i < NDEPTHS; i++)
         if (pct <= k_depths[i]) return i;
     return NDEPTHS - 1;
 }
 
+/* Text under the carousel for each row. The game's label buffer holds 0x20 bytes. */
 static void label_controls(int row, char *t) {
     const Controls *c = controls_get();
     switch (row) {
@@ -92,6 +94,8 @@ static void label_3d(int row, char *t) {
     }
 }
 
+/* Adds the port's two rows to the Options page. q: model slot per row; 0x3faa8 is the selected
+ * row. */
 int optm_options_rows(int32_t *q, char *label) {
     q[ROW_CONTROLS] = SLOT_PAD;
     q[ROW_3D] = SLOT_3D;
@@ -101,6 +105,9 @@ int optm_options_rows(int32_t *q, char *label) {
     return OPTIONS_ROWS;
 }
 
+/* Fills in one of the port's pages for the game's drawing code: props q, label and title.
+ * False on the game's own page. 0x3f99c / 0x3ebdc are the floating title model and its scale,
+ * 0x3ec00 is the number of rows. */
 bool optm_fill(int32_t *q, char *label, char *title) {
     if (s_page == PAGE_OPTIONS) return false;
     int sel = G_S32(0x3faa8);
@@ -134,6 +141,7 @@ static int step(int v, int lo, int hi, int by, int dir) {
     return v > hi ? lo : v < lo ? hi : v; /* round and round, like the game's lap count */
 }
 
+/* Moves the setting of `row` one step up (dir 1) or down (-1). */
 static void change(int row, int dir) {
     Controls *c = controls_edit();
     if (s_page == PAGE_CONTROLS) {
@@ -167,6 +175,8 @@ static void open_page(int page, int row) {
     G_F32(0x3faac) = 0.0f; /* the selected prop's spin */
 }
 
+/* Input for the port's pages and for opening them. True when the press was handled here.
+ * 0x3fa74 is the game's OK flag, 0x3fa70 back. */
 bool optm_input(void) {
     static int s_last_sel = -1;
     bool ok = G_U8(0x3fa74) & 1, back = G_U8(0x3fa70) & 1;
@@ -200,9 +210,11 @@ bool optm_meter(void) { return s_page == PAGE_CONTROLS && G_S32(0x3fa24) == 0xc;
 /* ---------------------------------------------------------------- props */
 
 static void tint(int r, int g, int b, int a) { fn_00004fb4(r, g, b, a); }
+/* normal, and greyed out for a setting that is off */
 static void tint_on(void) { tint(0xe6, 0xe6, 0xe6, 0xff); }
 static void tint_off(void) { tint(0x96, 0x96, 0x96, 0x64); }
 
+/* Uniform scale through the model's orientation matrix (its diagonal). */
 static void scale(uint8_t *o, float s) {
     AT_F32(o, 0x288) = s;
     AT_F32(o, 0x298) = s;
@@ -245,6 +257,8 @@ static void rock(uint8_t *o) {
     AT_F32(o, 0x284) = sinf(t * 3.0f) * 20.0f;
 }
 
+/* Draws prop i of the page. o is the model slot's record, already placed on the carousel; pass
+ * 1 is the reflection in the floor. False: the game draws it. */
 bool optm_prop(uint8_t *o, int i, int pass, int slot) {
     const Controls *c = controls_get();
     if (s_page == PAGE_OPTIONS && i < GAME_ROWS) return false;

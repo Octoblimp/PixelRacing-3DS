@@ -16,6 +16,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $proj = Join-Path $root "3DS Files"
 
+# Two letters that neither subst nor a drive uses.
 $taken = @()
 foreach ($line in (& subst.exe)) {
     if ($line -match '^([A-Za-z]):') { $taken += ($matches[1].ToUpper() + ":") }
@@ -43,11 +44,14 @@ try {
     & subst.exe $rootDrive $root
     if ($LASTEXITCODE -ne 0) { throw "subst $rootDrive failed" }
     try {
+        # The mapped drives as msys2 paths (/p, /o/tools).
         $msys = "/" + $drive.Substring(0, 1).ToLower()
         $tools = "/" + $rootDrive.Substring(0, 1).ToLower() + "/tools"
         # msys2's login shell does not see the Windows Python; hand make its full path.
         $py = (& python -c "import sys; print(sys.executable)").Trim() -replace '\\', '/'
         if ($py -match '^([A-Za-z]):(.*)$') { $py = "/" + $matches[1].ToLower() + $matches[2] }
+        # make runs from a script file, which avoids quoting it through PowerShell and bash. It also
+        # stamps the build folders with the drive letter for the stale-object check above.
         $script = Join-Path $env:TEMP "pixelracing_build.sh"
         @"
 cd $msys

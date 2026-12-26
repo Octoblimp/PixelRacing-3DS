@@ -3,8 +3,8 @@
 Reads decomp/raw/c/*.c and the thinned armv7 slice and writes decomp/raw/consts.txt (untracked,
 derived from the binary):
   TEXT  addr  u32  float      -- literal-pool / __const words (DAT_000xxxxx below __DATA)
-  PTR   addr  -> target       -- __nl_symbol_ptr / __data pointer slots (PTR_DAT_..., PTR_s_...)
-  STR   addr  "text"          -- __cstring entries referenced by address
+  PTR   addr  -> target       -- __nl_symbol_ptr / __data pointer slots (PTR_DAT_..., PTR_s_...),
+                                 with the text when the target is a __cstring entry
 Usage: python tools/gen_consts.py
 """
 import os, re, struct, sys
@@ -17,6 +17,7 @@ FILE_DATA = 0x3c000  # file offset of __DATA (va 0x3d000)
 
 def main():
     b = open(BIN, 'rb').read()
+    # __TEXT is mapped from 0x1000 at file offset 0; None past the end of the file
     def word(a):
         off = a - 0x1000 if a < TEXT_END else a - DATA_START + FILE_DATA
         return struct.unpack_from('<I', b, off)[0] if 0 <= off < len(b) - 3 else None

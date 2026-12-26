@@ -4,14 +4,15 @@
 Writes decomp/raw/asm/<addr>.s (literal-pool loads and PC-relative address formation resolved
 in comments) and decomp/signatures.tsv:
 
-    addr  name  nparams  float_params  float_return  callers
+    addr  name  nparams  float_params  ret_float_callee  ret_float_callers  ncallers
 
 Signature heuristics (softfp: floats travel in r0-r3 / r0):
   * a parameter register rN is "float" if its first read in the function is a VMOV into a VFP/
     NEON register (vmov sX, rN / vmov dX, rN, rM) and it is not read as an integer before that;
-  * a function returns float if a VMOV r0, sX (or vmov r0, r1, dX) is the last write to r0 before
-    a return, and the caller side agrees: call sites read r0 with vmov after the bl;
-  * nparams = highest of r0-r3 read before being written (stack params flagged as '+').
+  * ret_float_callee = 1 if a VMOV r0, sX (or vmov r0, r1, dX) is the last write to r0 before
+    every return; ret_float_callers = how many of the ncallers calls read r0 with a vmov right
+    after the bl;
+  * nparams = highest of r0-r3 read before being written (stack parameters are not seen).
 These are hints for the translators, not ground truth -- check against the Wii decomp.
 
 Usage: python tools/disasm.py
@@ -28,6 +29,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "build", "bin", "3d_pixel_racing.armv7")
 
 
+# Section name -> (address, size, file offset); also fills the three tables below.
 def load_sections(d):
     ncmds = struct.unpack_from("<I", d, 16)[0]
     off, secs = 28, {}
@@ -49,6 +51,8 @@ def load_sections(d):
     return secs
 
 
+# Each section's first indirect symbol, (symoff, nsyms, stroff, strsize), and the indirect symbol
+# table's (offset, count).
 RESERVED1, SYMTAB, DYSYM = {}, [], []
 
 
@@ -64,6 +68,7 @@ def import_names(d, secs):
         first = RESERVED1[sec]
         for i in range(size // esz):
             idx = struct.unpack_from("<I", d, indoff + 4 * (first + i))[0]
+            # INDIRECT_SYMBOL_LOCAL / _ABS: no name
             if idx & 0xC0000000:
                 continue
             strx = struct.unpack_from("<I", d, symoff + 12 * idx)[0]
@@ -78,6 +83,7 @@ def main():
     taddr, tsize, toff = secs["__text"]
     cs_addr, cs_size, cs_off = secs["__cstring"]
 
+    # word / C string at an iOS address, None outside the file's data
     def rd32(a):
         for name, (sa, ss, so) in secs.items():
             if sa <= a < sa + ss and so:
@@ -90,7 +96,7 @@ def main():
             return d[o:d.index(b"\0", o)].decode("latin1")
         return None
 
-    # stub names: __symbolstub1 entries map to the imports via Ghidra's names in functions.tsv
+    # names for branch targets: imports by their stubs, then Ghidra's functions
     stub_names = import_names(d, secs)
     ftsv = os.path.join(ROOT, "decomp", "raw", "functions.tsv")
     for line in open(ftsv, encoding="utf-8"):
@@ -101,6 +107,7 @@ def main():
     rows = list(csv.DictReader(open(os.path.join(ROOT, "decomp", "symbols.csv"))))
     addrs = sorted(int(r["addr"], 16) for r in rows)
     names = {int(r["addr"], 16): r["name"] for r in rows}
+    # a function runs to the next one's start, so its literal pool is included
     ends = {a: (addrs[i + 1] if i + 1 < len(addrs) else taddr + tsize) for i, a in enumerate(addrs)}
 
     md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
@@ -115,6 +122,7 @@ def main():
         code = d[toff + a - taddr: toff + end - taddr]
         lines = []
         insns = []
+        # capstone stops at anything it cannot decode: note a halfword of data and go on after it
         off = 0
         while off < len(code):
             got = False
@@ -127,7 +135,8 @@ def main():
                 off += 2
             if not got and off >= len(code):
                 break
-        # analysis
+        # One pass for the signature hints and the listing. movpend: registers holding a
+        # movw/movt constant that an `add rX, pc` may turn into an address.
         written, read_first = set(), {}
         float_param = set()
         last_r0_float = False

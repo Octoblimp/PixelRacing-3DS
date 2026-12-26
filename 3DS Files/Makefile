@@ -71,6 +71,7 @@ endif
 #---------------------------------------------------------------------------------
 # options for code generation
 #---------------------------------------------------------------------------------
+# -mword-relocations: the .3dsx loader can only relocate whole words.
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
 CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections -fno-strict-aliasing \
@@ -91,6 +92,8 @@ LIBS	:= -lcitro3d -lctru -lm
 LIBDIRS	:= $(CTRULIB)
 
 #---------------------------------------------------------------------------------
+# This Makefile runs twice: from here it collects the sources and starts itself again inside
+# $(BUILD), where the else part at the end compiles and links.
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 #---------------------------------------------------------------------------------
 

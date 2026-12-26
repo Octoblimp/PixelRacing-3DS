@@ -27,6 +27,7 @@ OVERRIDES = {
     "00005654": "void fn_00005654(void *p)",                               # CxFree
 }
 
+# Objective-C methods: rewritten for the 3DS, not ported, so they need no prototype.
 SKIP_CLASSES = {"platform-objc"}
 
 
@@ -45,6 +46,7 @@ def module_overrides():
     return out
 
 
+# (return type, [parameter declarations]) from the pseudo-C's function header, or None.
 def ghidra_decl(addr):
     fs = glob.glob(os.path.join(ROOT, "decomp", "raw", "c", addr + "_*.c"))
     if not fs:
@@ -58,6 +60,7 @@ def ghidra_decl(addr):
     return ret, params
 
 
+# The C type the prototypes use for a Ghidra type.
 def ctype(gt):
     gt = gt.strip()
     if "*" in gt:
@@ -94,6 +97,7 @@ def main():
             types = [ctype(p if "*" in p else (p.rsplit(" ", 1)[0] if " " in p else p)) for p in gparams]
         else:
             gret, types = "void", ["int"] * int(sg.get("nparams") or 0)
+        # Ghidra often types a float in a core register as int; the register hints know better
         for i in range(min(4, len(types))):
             if f"r{i}" in fregs and types[i] == "int":
                 types[i] = "float"

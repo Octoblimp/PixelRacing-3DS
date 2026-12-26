@@ -1,12 +1,15 @@
-/* m_0a184.c -- game flow: menu-state transitions, save load, race/track setup, car spawn,
- * track map + racing-line builder. iOS range [0x0000a184, 0x0000d800).
+/* m_0a184.c -- game flow: menu-state transitions, save load, race/track setup, car spawn, track
+ * map + racing-line builder. iOS range [0x0000a184, 0x0000d800).
  *
- * Shared state used here (iOS addresses, see the report in the module notes):
- *   0x3f848 menu/game state (set by fn_0000a484), 0x3f840 "screen" state of the tick
- *   0x48ae0 car array, 8 (G_S32(0x3e9c8)) cars of 0x678 bytes; 0x4f260 backup copy
- *   0x44000/0x44400/0x44800/0x46400 20x20 byte grids (map layers / racing-line order)
- *   0x45640 racing line: 255 x {float row, float col}, G_S32(0x3f948) points
- */
+ * Shared state used here (iOS addresses):
+ *   0x3f848  flow state, set by fn_0000a484: 1 title, 2 attract race, 4 load save then menus, 5
+ *            race, 6 next-race info screen, 7 race finished, 8 replay, 9 help page
+ *   0x3f840  what the tick runs: 6 menus, 7 race, 8 results / next-race screen, 9 help page
+ *   0x48ae0  car array, 8 (G_S32(0x3e9c8)) cars of 0x678 bytes; 0x4f260 is a backup copy
+ *   0x44000/0x44400/0x44800/0x46400  20x20 byte grids (map layers / racing-line order)
+ *   0x45640  racing line: 255 x {float row, float col}, G_S32(0x3f948) points, point 1 = start
+ *   0x3f8f0/0x3f8f4  screen fade, current and target (0xff = black)
+ * A map tile is 812 world units; rows run along x and columns along z. */
 #include "ios.h"
 #include "net_game.h"
 
@@ -15,21 +18,23 @@
 #define CAR_BAK(i) ((uint8_t *)G(0x4f260) + (i) * CAR_SIZE)
 #define NCARS G_S32(0x3e9c8)
 
-/* Game-mode ids live in globals (compared against the current mode G_S32(0x3f9dc)). */
+/* Game-mode ids live in globals (compared against the current mode G_S32(0x3f9dc)). The menu
+ * lists them in another order. */
 #define MODE_CUR G_S32(0x3f9dc)
-#define MODE_A G_S32(0x3ebe0) /* 1 */
-#define MODE_B G_S32(0x3ebe4) /* 2 */
-#define MODE_C G_S32(0x3ebe8) /* 3 */
-#define MODE_D G_S32(0x3ebec) /* 4 */
-#define MODE_E G_S32(0x3f9d8)
+#define MODE_A G_S32(0x3ebe0) /* 1: Capture the Flag */
+#define MODE_B G_S32(0x3ebe4) /* 2: Hot Pursuit */
+#define MODE_C G_S32(0x3ebe8) /* 3: Single Race */
+#define MODE_D G_S32(0x3ebec) /* 4: Time Trial */
+#define MODE_E G_S32(0x3f9d8) /* 0: Championship */
 
-/* 20x20 byte grids, row stride 20. */
+/* 20x20 byte grids, row stride 20. Careful: the first two names are swapped. GRID_OBJ holds the
+ * ground height of each tile (x100 units) and GRID_HGT holds its object id. */
 #define GRID_STRIDE 0x14
-#define GRID_OBJ ((uint8_t *)G(0x44000))   /* slot 0x3f09c */
-#define GRID_HGT ((uint8_t *)G(0x44400))   /* slot 0x3f0a8 */
+#define GRID_OBJ ((uint8_t *)G(0x44000))   /* slot 0x3f09c: heights */
+#define GRID_HGT ((uint8_t *)G(0x44400))   /* slot 0x3f0a8: object ids */
 #define GRID_TILE ((uint8_t *)G(0x44800))  /* slot 0x3f0b8: road tile type */
 #define GRID_ORDER ((uint8_t *)G(0x46400)) /* slot 0x3f0c8: racing-line order */
-#define LINE_PTS ((float *)G(0x45640))     /* slot 0x3f0c0 */
+#define LINE_PTS ((float *)G(0x45640))     /* slot 0x3f0c0: point n is [n*2] row, [n*2+1] col */
 
 /* memset_pattern16 (Darwin libc). */
 static void m0a184_memset_pattern16(void *dst, const void *pat, size_t len)
@@ -48,15 +53,22 @@ static int m0a184_clamp(int v, int hi)
     return v > hi ? hi : v;
 }
 
-/* 0x0000a184 -- in-race HUD buttons: set visibility, read presses into a control bitmask */
+/* 0x0000a184 -- HUD / menu buttons: set which are shown and turn new presses into control bits.
+ * Button i of the table is at b + i * 0x20: +0x14 held, +0x15 just pressed, +0x16 visible, +0x1c
+ * icon. fn_0002bf68 is the same function reading the held byte.
+ * Buttons: 1 brake/back, 2 gas/ok, 3 left, 4 right, 5 down, 6 up, 7 nitro (race only), 11 pause
+ * or help, 13 second ok (menus), 14 "rate this app".
+ * Bits: 0x100 gas/ok, 0x200 brake/back, 0x800 reverse, 8 left, 4 right, 1 down, 2 up, 0x10
+ * nitro, 0x1010 pause. */
 int fn_0000a184(int car)
 {
     int state = G_S32(0x3f848);
     uint8_t *b = G(0x40388); /* HUD button table, 0x20 bytes per button */
     unsigned flags, r;
     int screen, pause_mode;
-    uint8_t fab8;
+    uint8_t fab8; /* menu scene shown (0x3fab8) */
 
+    /* No buttons outside the known states, unless the race is paused. */
     if (!((unsigned)(state - 1) < 2 || state == 4 || state == 6 || state == 7 || state == 5 ||
           state == 8 || state == 9 || (G_U8(0x3f9e0) & 1)))
         return 0;
@@ -75,12 +87,13 @@ int fn_0000a184(int car)
     b[0x1b6] = fab8;
     b[0x1d6] = fab8;
     if (G_U8(0x3fab4) != 0 && (state == 5 || state == 8))
-        pause_mode = 3;
+        pause_mode = 3; /* pause icon */
     else
-        pause_mode = 4;
+        pause_mode = 4; /* help icon */
     AT_S32(b, 0x17c) = pause_mode;
     b[0xf6] = state == 5;
 
+    /* Brake: once the car has (nearly) stopped, the same button means reverse. */
     if (state == 5 && !(G_U8(0x3f9e0) & 1)) {
         flags = 0;
         if (b[0x35] != 0) {
@@ -104,6 +117,8 @@ int fn_0000a184(int car)
         flags |= 0x10;
 
     r = flags;
+    /* Button 11 pauses a race and leaves a help page. Anywhere else it opens the help pages,
+     * after saving the states to come back to. */
     if (b[0x175] != 0) {
         r = flags | 0x1010;
         if (pause_mode != 3 && state != 9) {
@@ -117,7 +132,7 @@ int fn_0000a184(int car)
     return (int)r;
 }
 
-/* 0x0000a370 -- open help/info page N (loads "page_NN.png" into texture 0xa9, state 9) */
+/* 0x0000a370 -- open help page N, 0..11 (loads "page_NN.png" into texture 0xa9, state 9) */
 void fn_0000a370(int page)
 {
     char buf[256];
@@ -127,6 +142,7 @@ void fn_0000a370(int page)
     if (page > 11)
         page = 11;
     G_S32(0x3f844) = page;
+    /* Page 6 is the only one whose file name ends in "b". */
     snprintf(buf, sizeof(buf), "%s_%02d%s", "page", page, page == 6 ? "b.png" : ".png");
     fn_0000ff60(0xa9, buf, 0);
     /* 3DS: the page's own "leave" flag (tick_screen) is the one the menus set when they finish
@@ -139,7 +155,9 @@ void fn_0000a370(int page)
     fn_000209e8();
 }
 
-/* 0x0000a40c -- Game_NextState: advance the menu/game state machine (not a Ghidra function; called by the tick).
+/* 0x0000a40c -- Game_NextState: go to the state that follows the current one; the tick calls it
+ * when a screen has finished. Order: title -> attract race -> load save and menus -> (race info
+ * -> race -> results) for each race -> menus.
  * Not in decomp/symbols.csv; its prototype comes from decomp/protos/m_0a184.tsv. */
 void fn_0000a40c(void)
 {
@@ -164,6 +182,8 @@ void fn_0000a40c(void)
         fn_0000a484(5);
         break;
     case 7:
+        /* After the results: the replay if asked for, else the next race of the championship
+         * (0x3f8b4 races done of 0x3e9cc), else back to the menus. */
         if (G_U8(0x3f88c) & 1)
             fn_0000a484(8);
         else if (G_S32(0x3f8b4) < G_S32(0x3e9cc))
@@ -177,24 +197,26 @@ void fn_0000a40c(void)
     fn_00004254(1);
 }
 
-/* fn_0000a484 helper: reset the unlock tables when there is no usable save. */
+/* fn_0000a484 helper: default settings and unlocks when there is no usable save, then write them
+ * out. Starts with about half of the tracks, cars and characters (all of them if 0x3f8c0 is
+ * set). */
 static void m0a184_save_defaults(int *tracks, int *cars_a, int *cars_b)
 {
     int u;
 
-    G_F32(0x3e9bc) = 3.0f;
-    G_F32(0x3e9b8) = 1.0f;
-    G_S32(0x3e9e0) = 1;
-    G_S32(0x3ea20) = G_S32(0x3f8c4) == 0;
-    G_S32(0x3e9e4) = 3;
-    G_S32(0x3f8bc) = 0;
-    G_S32(0x3f8ac) = 0;
+    G_F32(0x3e9bc) = 3.0f; /* drive assist: high */
+    G_F32(0x3e9b8) = 1.0f; /* difficulty: easy */
+    G_S32(0x3e9e0) = 1; /* music on */
+    G_S32(0x3ea20) = G_S32(0x3f8c4) == 0; /* pit stops, off in the demo version */
+    G_S32(0x3e9e4) = 3; /* laps */
+    G_S32(0x3f8bc) = 0; /* CPU cars race too */
+    G_S32(0x3f8ac) = 0; /* horizon tilts */
     if (G_S32(0x3f8c0) == 0) {
         for (int i = 0; i < 10; i++)
             tracks[i] = i < 5;
         u = 0;
     } else {
-        m0a184_memset_pattern16(tracks, G(0x3cd70), 0x28);
+        m0a184_memset_pattern16(tracks, G(0x3cd70), 0x28); /* ten 1s */
         u = 1;
     }
     cars_a[0] = 1;
@@ -222,7 +244,8 @@ static void m0a184_save_defaults(int *tracks, int *cars_a, int *cars_b)
     fn_0000fe34();
 }
 
-/* fn_0000a484 helper: unlock the first locked entry of `tab` (n entries) as reward `kind`. */
+/* fn_0000a484 helper: unlock the first locked entry of `tab` (n entries). 0x3eb3c / 0x3eb40 tell
+ * the results screen what was won: kind 0 track, 1 car, 2 character, -1 nothing. */
 static void m0a184_unlock_next(int *tab, int n, int kind)
 {
     for (int i = 0; i < n; i++) {
@@ -236,14 +259,15 @@ static void m0a184_unlock_next(int *tab, int n, int kind)
     G_S32(0x3eb3c) = -1;
 }
 
-/* 0x0000a484 -- Game_SetState: enter menu/game state N (1 title, 2 attract race, 4 load save,
- * 5/8 start race, 6 random quick race, 7 race finished, 9 help page) */
+/* 0x0000a484 -- Game_SetState: enter flow state N (1 title, 2 attract race, 4 load save, 5 race,
+ * 6 draw the next track and show its info, 7 race finished, 8 replay, 9 help page). Each block
+ * does the state's setup and picks what the tick runs (0x3f840). */
 void fn_0000a484(int state)
 {
     char buf[256];
     int *tracks = (int *)G(0x481f4); /* slot 0x3f370: track unlocked[10] */
-    int *cars_a = (int *)G(0x4819c); /* slot 0x3f368: unlocked[11] */
-    int *cars_b = (int *)G(0x481c8); /* slot 0x3f36c: unlocked[11] */
+    int *cars_a = (int *)G(0x4819c); /* slot 0x3f368: car unlocked[11] */
+    int *cars_b = (int *)G(0x481c8); /* slot 0x3f36c: character unlocked[11] */
 
     G_S32(0x3f848) = state;
     ng_state(state); /* 3DS: multi-card races */
@@ -251,6 +275,8 @@ void fn_0000a484(int state)
     if (state == 1) {
         int a;
 
+        /* Title: the menu scene fades in from black. The globe view starts where it was left,
+         * with its heading brought back to 0..359. */
         fn_00010160();
         G_S32(0x3f874) = 0;
         G_S32(0x3f878) = 0;
@@ -276,14 +302,18 @@ void fn_0000a484(int state)
         int n, tr, wx, coin, dir;
         float f;
 
+        /* Attract race: AI cars only, on a random track, weather and direction. */
         fn_00011dbc();
         G_S32(0x3fa28) = 4;
         G_S32(0x3fa24) = 4;
         G_U8(0x3f928) = 1;
         G_U8(0x3f920) = 1;
+        /* No human players while the roster is filled, so every car gets a CPU driver; then one,
+         * so that there is one view to draw. */
         G_S32(0x3e9b0) = 0;
         fn_000117b0();
         G_S32(0x3e9b0) = 1;
+        /* Grid order = car order, no points, new tyres (+0x3f0..0x504) and a full tank (+0x20). */
         n = NCARS;
         for (int i = 0; i < n; i++) {
             uint8_t *c = CAR(i);
@@ -302,6 +332,7 @@ void fn_0000a484(int state)
         coin = fn_00004400(2);
         snprintf(buf, sizeof(buf), "map_%02d", ((int *)G(0x3eafc))[G_S32(0x3f8b0)]);
         fn_0000cd00(buf);
+        /* dir = -1 or +1 */
         f = (float)coin + -0.5f;
         if (f < 0.0f)
             dir = -1;
@@ -313,12 +344,15 @@ void fn_0000a484(int state)
     }
 
     if (G_S32(0x3f848) == 5) {
+        /* Race on the track, weather and direction chosen in state 6 or in the menu. */
         fn_0000b054(G_S32(0x3f8b0), G_S32(0x3f8b8), G_S32(0x3e9d0), 0);
         fn_0001026c();
         G_S32(0x3f840) = 7;
     }
 
     if (G_S32(0x3f848) == 8) {
+        /* Replay of the last race: same setup; 0x3f88c makes fn_0000b054 restore the start
+         * order. */
         fn_0000b054(G_S32(0x3f8b0), G_S32(0x3f8b8), G_S32(0x3e9d0), 0);
         fn_0001026c();
         G_S32(0x3f840) = 7;
@@ -328,9 +362,11 @@ void fn_0000a484(int state)
         void **save = (void **)G(0x477ec); /* slot 0x3f184: save buffer */
         int r;
 
+        /* Load the save, then the menus. The map is emptied (20x20, no road) because the menu
+         * scene has no track. */
         G_U8(0x3fab8) = 1;
         G_U8(0x3f910) = 0;
-        G_S32(0x3fa28) = 5;
+        G_S32(0x3fa28) = 5; /* title screen ("start") */
         G_U8(0x3f888) = 1;
         fn_00004550();
         G_S32(0x3fa24) = 5;
@@ -355,10 +391,12 @@ void fn_0000a484(int state)
         *save = NULL;
         *save = fn_000055f8(0x80);
 
+        /* Demo version: never reads a save. */
         if (G_S32(0x3f8c4) != 0) {
             puts("Savefile not found");
             memset(*save, 0, 0x80);
             m0a184_save_defaults(tracks, cars_a, cars_b);
+        /* Same layout as written by fn_0000fe34 (m_0d800.c). */
         } else if ((r = fn_00036274("RaceData", *save, 0x80)) < 0) {
             if (r == -3)
                 puts("Savefile was corrupted, it have been deleted");
@@ -384,6 +422,7 @@ void fn_0000a484(int state)
                 cars_a[i] = s[0x1e + i];
             for (int i = 0; i < 10; i++)
                 cars_b[i] = s[0x32 + i];
+            /* "unlock everything" build flag */
             if (G_S32(0x3f8c0) != 0) {
                 m0a184_memset_pattern16(tracks, G(0x3cd70), 0x28);
                 for (int i = 0; i < 11; i++) {
@@ -391,6 +430,8 @@ void fn_0000a484(int state)
                     cars_b[i] = 1;
                 }
             }
+            /* Demo: one track, one car, one character. Never reached, the demo took the first
+             * branch above. */
             if (G_S32(0x3f8c4) != 0) {
                 memset(tracks, 0, 0x28);
                 tracks[3] = 1;
@@ -415,6 +456,8 @@ void fn_0000a484(int state)
         /* 3DS: a multi-card race draws the same track and weather on every console */
         srand(ng_session() ? ng_seed_next() : fn_00004208());
         G_U8(0x3f920) = 1;
+        /* Start the list of raced tracks, or of used weathers, over once everything on it was
+         * used. */
         coin = fn_00004400(2);
         for (i = 0; i < 10; i++)
             if (used[i] == 0 && tracks[i] != 0)
@@ -432,6 +475,7 @@ void fn_0000a484(int state)
         if (!any)
             memset(wx_used, 0, 0x14);
 
+        /* A random track that is unlocked and not raced yet. */
         tr = fn_00004400(10);
         for (;;) {
             tr %= 10;
@@ -439,6 +483,8 @@ void fn_0000a484(int state)
                 break;
             tr += fn_00004400(10);
         }
+        /* About half of the races are sunny (0); the others take a bad weather (1..4) not used
+         * yet. The re-roll can also land on 0. */
         if (fn_00004400(100) <= 50) {
             used[tr] = 1;
             wx = 0;
@@ -453,8 +499,11 @@ void fn_0000a484(int state)
                 wx = k;
             }
         }
+        /* Remember the start order, for a replay. */
         if (NCARS > 0)
             memcpy(G(0x471d8), G(0x476c4), NCARS > 1 ? NCARS * 4 : 4); /* 0x3f130 <- 0x3f16c */
+        /* Single Race: the player picks everything on the next screen, so start from fixed
+         * values. */
         if (MODE_CUR == MODE_C) {
             wx = 0;
             dir = 1;
@@ -474,7 +523,8 @@ void fn_0000a484(int state)
     if (G_S32(0x3f848) != 7)
         return;
 
-    /* Race finished: a human winner unlocks the next item of the current mode. */
+    /* Race finished. After the last race (0x3fac4, podium shown) a human winner unlocks the next
+     * item of the current mode, but only if CPU cars took part (0x3f8bc == 0). */
     fn_0000bed0();
     G_S32(0x3eb3c) = -1;
     G_S32(0x3eb40) = -1;
@@ -507,7 +557,8 @@ void fn_0000a484(int state)
 }
 
 /* 0x0000b054 -- Track_Load(track, weather, dir, reset): load the map's object models, weather
- * texture, height/road maps and road tiles, then set up the mode's race rules and AI speed. */
+ * texture, height/road maps and road tiles, then set up the mode's race rules and AI speed. dir
+ * +1 normal, -1 reverse; reset 1 (attract race) turns the pit stops off. */
 void fn_0000b054(int track, int weather, int dir, int reset)
 {
     char name[64], tiles[64], maps[64], objs[64], nm[256];
@@ -546,6 +597,7 @@ void fn_0000b054(int track, int weather, int dir, int reset)
         }
         G_U8(0x3f98c) = 1;
     }
+    /* Current direction, track and weather, then clear the per-race state. */
     G_S32(0x3e9d0) = dir;
     G_S32(0x3f8b0) = track;
     G_S32(0x3f8b8) = weather;
@@ -555,12 +607,16 @@ void fn_0000b054(int track, int weather, int dir, int reset)
     if (reset == 1)
         G_S32(0x3f8e0) = 0;
 
+    /* 0x3eafc: map file number of each track. */
     snprintf(name, sizeof(name), "map_%02d", ((int *)G(0x3eafc))[G_S32(0x3f8b0)]);
     snprintf(tiles, sizeof(tiles), "models/map_tiles");
     snprintf(maps, sizeof(maps), "models/maps");
     snprintf(path, sizeof(path), "models/maps/%s_objs.txt", name);
     snprintf(objs, sizeof(objs), "models/objs");
 
+    /* The _objs.txt file has one "model kind scale" row per object id; "-" = unused row. Rows
+     * 0..19 are the models seen up close, 20..39 their low-detail versions, 40 and up textures
+     * only. */
     size = fn_000058b8(&txt, 0, path);
     for (pos = 0, i = 0; pos < size; i++) {
         sscanf(txt + pos, "%s %d %d", nm, &a, &b);
@@ -585,22 +641,26 @@ void fn_0000b054(int track, int weather, int dir, int reset)
             } else {
                 snprintf(png, sizeof(png), "%s/%s.png", objs, nm);
                 switch (i) {
-                case 40: fn_0000ff60(0xa4, png, 0); break;
-                case 41: fn_0000ff60(0xa0, png, 0); break;
-                case 42: fn_0000ff60(0xa1, png, 0); break;
-                case 44: fn_0000ff60(0x9e, png, 0); break;
+                case 40: fn_0000ff60(0xa4, png, 0); break; /* sky */
+                case 41: fn_0000ff60(0xa0, png, 0); break; /* star */
+                case 42: fn_0000ff60(0xa1, png, 0); break; /* sun */
+                case 44: fn_0000ff60(0x9e, png, 0); break; /* sun flares */
                 default: break;
                 }
             }
         }
+        /* The rest of a row has a fixed width: a two-digit kind, a one-digit scale, spaces and
+         * CR LF: 7 characters. */
         pos += (int)strlen(nm) + 7;
     }
 
+    /* Snow and rain share texture slot 0x7f. */
     if (G_S32(0x3f8b8) == 4)
         fn_0000ff60(0x7f, "/models/others/snow.png", 0);
     if (G_S32(0x3f8b8) == 3)
         fn_0000ff60(0x7f, "/models/others/drop.png", 0);
 
+    /* The map itself, then its three colour layers: ground, tree and road tint per tile. */
     snprintf(path, sizeof(path), "%s/%s", maps, name);
     fn_0000cd64(path);
     snprintf(path, sizeof(path), "%s/%s_grnd.pbm", maps, name);
@@ -610,6 +670,9 @@ void fn_0000b054(int track, int weather, int dir, int reset)
     snprintf(path, sizeof(path), "%s/%s_road.pbm", maps, name);
     fn_0000fff0(path, 2);
 
+    /* Road tiles are the same on every track: loaded once. Slots by tile type: 1/2 straights,
+     * 3..6 corners (all share one texture), 7 crossing. 8 also holds the flat road model and 9
+     * is the pit road. */
     if (!(G_U8(0x3f8fc) & 1)) {
         int *road = (int *)G(0x47770); /* slot 0x3f17c: road tile texture/model slots[10] */
 
@@ -634,21 +697,25 @@ void fn_0000b054(int track, int weather, int dir, int reset)
         fn_0000ff60(road[9], tmp, 0);
     }
 
+    /* Number the racing line; stop here if a request to leave came in meanwhile (0x3f878). */
     fn_0000cfc8();
     if (G_S32(0x3f878) != 0)
         return;
 
     {
         int mode = MODE_CUR;
-        float base;
+        float base; /* AI speed base, see 0x3e9b4 below */
 
         if (mode == MODE_A) {
+            /* Capture the Flag: cars from 0x3f9d0 up are not players. Target 100 points. */
             int p = G_S32(0x3e9ac);
             G_S32(0x3f9d0) = p;
             G_S32(0x3f9ac) = 0;
             AT_S32(CAR(p - 1), 0xf4) = 0;
             G_S32(0x3e9d4) = 100;
         } else if (mode == MODE_B) {
+            /* Hot Pursuit: +0x108 = police car (roster team 1), +0x10c = car being chased.
+             * Target 30. */
             int n = NCARS;
             int *grid = (int *)G(0x47544); /* slot 0x3f168: per-car setup, 6 ints each */
             for (i = 0; i < n; i++) {
@@ -663,14 +730,18 @@ void fn_0000b054(int track, int weather, int dir, int reset)
             }
             G_S32(0x3e9d4) = 30;
         } else if (mode == MODE_D || mode == MODE_E || mode == MODE_C) {
-            G_S32(0x3e9d4) = G_S32(0x3e9e4);
+            G_S32(0x3e9d4) = G_S32(0x3e9e4); /* laps from the settings */
         }
 
+        /* Race view on, menu scene off, fade in from black. */
         G_U8(0x3fab4) = 1;
         G_U8(0x3fab8) = 0;
         G_S32(0x3f8f0) = 0xff;
         G_S32(0x3f8f4) = 0;
 
+        /* AI speed base (0x3e9b4, lower = faster cars) from the difficulty (1 easy .. 3 hard)
+         * and a tweak per track. In Capture the Flag and Hot Pursuit it also drops with each
+         * race done. */
         base = 5.0f / ((G_F32(0x3e9b8) - 1.0f) * 20.0f + 1.0f) + 7.0f +
                ((float *)G(0x3eaac))[G_S32(0x3f8b0)];
         if (mode == MODE_E || mode == MODE_C || mode == MODE_D)
@@ -682,8 +753,9 @@ void fn_0000b054(int track, int weather, int dir, int reset)
     fn_00004550();
 }
 
-/* 0x0000b910 -- Race_Reset: restore replay state, reset camera/lights/projection, place car 0
- * and the chase camera, reset per-race flags and reload the current map. */
+/* 0x0000b910 -- Race_Reset: set up the scene of the info / results screen: put back what a
+ * replay changed, reset camera, shadow projection and weather, place car 0 and the camera behind
+ * it, reset per-race flags and reload the current map. */
 void fn_0000b910(void)
 {
     uint8_t *cam = G(0x5c160); /* camera/light block */
@@ -691,6 +763,7 @@ void fn_0000b910(void)
     float a, ang, s, c;
     int state, deg;
 
+    /* After a replay: the live order and cars were kept by fn_0000b054, put them back. */
     if (G_U8(0x3f88c) & 1) {
         int n = NCARS;
 
@@ -712,13 +785,14 @@ void fn_0000b910(void)
     G_U8(0x402f4) = 1;   /* PTR 0x3d294 */
     G_U8(0x3fee0) = 0;
     G_U8(0x3fab0) = 1;
-    G_S32(0x3fa28) = 30;
+    G_S32(0x3fa28) = 30; /* track screen */
     G_F32(0x482b4) = -0.1f; /* PTR 0x3d27c */
     fn_0000fc98();
     fn_0000fc28();
 
     G_U16(0x3eb9c) = 0x100;
     G_U16(0x3eba0) = 0x100;
+    /* Full-screen viewport: x, y, width, height as fractions. */
     AT_S32(cam, 0x28) = 0;
     AT_S32(cam, 0x38) = 0;
     AT_F32(cam, 0x48) = 1.0f;
@@ -735,7 +809,7 @@ void fn_0000b910(void)
     fn_00037d5c(G(0x428b8), -G_F32(0x47f94), G_F32(0x47f94), G_F32(0x47254), -G_F32(0x47254),
                 0.5f, 0.5f, 0.5f, 0.5f);
 
-    /* Chase camera behind car 0. */
+    /* Camera 235 units behind car 0 and 150 above it. */
     a = G_F32(0x3fa38) + 180.0f;
     AT_F32(cam, 0x3f4) = a;
     ang = a * 0.0174533f;
@@ -747,6 +821,8 @@ void fn_0000b910(void)
     G_U8(0x3f924) = 0;
     fn_000042e0();
 
+    /* Weather, four groups of {ticks to hold, level 0..10, step per tick}: fog, night, rain,
+     * snow. Only the group of the current weather is run (tick.c). */
     G_S32(0x3e9f0) = 1;
     G_F32(0x3e9f4) = 0.5f;
     G_F32(0x3e9f8) = 0.1f;
@@ -760,9 +836,10 @@ void fn_0000b910(void)
     G_F32(0x3ea18) = 0.5f;
     G_F32(0x3ea1c) = 0.1f;
     AT_S32(cam, 4) = 0;
-    G_U8(0x3f990) = 0;
-    G_S32(0x3f984) = 0;
-    G_S32(0x3f988) = 0;
+    G_U8(0x3f990) = 0; /* not recording */
+    G_S32(0x3f984) = 0; /* not replaying */
+    G_S32(0x3f988) = 0; /* race frame counter */
+    /* Car 0 with the first player's car model and driver face. -2: nobody drives it. */
     fn_0000bf74(0, ((int *)G(0x47544))[0], ((int *)G(0x47544))[2]); /* slot 0x3f168 */
     fn_0000cc3c();
 
@@ -784,12 +861,14 @@ void fn_0000b910(void)
         G_U8(0x3f920) = 0;
         G_U8(0x3f890) = (G_U8(0x3f9e4) & 1) ^ 1;
     }
+    /* The plane on the globe flies from where it is to the current track. */
     G_U32(0x3fa3c) = G_U32(0x3fa34);
     G_S32(0x3fa44) = G_S32(0x3f8b0);
     G_S32(0x47540) = 0; /* slot 0x3f164 */
     deg = (int)G_F32(0x3fa38) % 360;
     G_F32(0x3fa40) = (float)deg;
     G_F32(0x3fa38) = (float)deg;
+    /* 0x3f90c: the player can pick the track on this screen, only in a Single Race. */
     if (MODE_CUR == MODE_C) {
         G_U8(0x3f908) = 0;
         G_U8(0x3f90c) = state == 6;
@@ -803,7 +882,8 @@ void fn_0000b910(void)
     fn_000209e8();
 }
 
-/* 0x0000bed0 -- Race_SortOrder: race order (0x47060) = car indices sorted by score (+0xa0), best first */
+/* 0x0000bed0 -- Race_SortOrder: points order (0x47060) = car indices sorted by total points
+ * (+0xa0), best first */
 void fn_0000bed0(void)
 {
     int *order = (int *)G(0x47060); /* slot 0x3f0f0 */
@@ -822,7 +902,9 @@ void fn_0000bed0(void)
     }
 }
 
-/* fn_0000bf74 helper: grid-start position of slot `row` next to the start tile. */
+/* fn_0000bf74 helper: put a car on the starting grid. `row` is negative: -1 is the front of the
+ * grid, -8 the back. Cars stand 100 units apart, alternating between two lanes 203 units apart.
+ * tile 1 = the road runs along z, else along x. */
 static void m0a184_grid_slot(uint8_t *c, int row, int tile)
 {
     float d = (float)G_S32(0x3e9d0);
@@ -842,8 +924,9 @@ static void m0a184_grid_slot(uint8_t *c, int row, int tile)
     }
 }
 
-/* 0x0000bf74 -- Car_Spawn(car, model, color): reset the car struct, pick its controller, place it
- * on the starting grid (or along the racing line) and drop it onto the ground. */
+/* 0x0000bf74 -- Car_Spawn(car, model, face): reset the car struct, pick its controller, place it
+ * on the starting grid (or along the racing line) and drop it onto the ground. Total points
+ * (+0xa0), fuel (+0x20) and tyre wear are kept, they carry over between races. */
 void fn_0000bf74(int car, int model, int color)
 {
     uint8_t *c = CAR(car);
@@ -852,6 +935,8 @@ void fn_0000bf74(int car, int model, int color)
     int w1, h1;
     float h;
 
+    /* Clear everything that belongs to one race: gears, lap times, laps, damage, messages,
+     * speeds. */
     AT_S32(c, 0x10) = 0;
     AT_S32(c, 0x14) = 0;
     AT_S32(c, 0x18) = 0;
@@ -885,6 +970,7 @@ void fn_0000bf74(int car, int model, int color)
     memset(c + 0x298, 0, 0x24);
     for (int k = 0; k < 11; k++)
         memcpy(c + 0x2bc + k * 12, c + 0x2b0, 12); /* position history */
+    /* Five on-screen message lines, blank and white. */
     strcpy((char *)c + 0x12c, " ");
     strcpy((char *)c + 0x14c, " ");
     strcpy((char *)c + 0x16c, " ");
@@ -893,6 +979,7 @@ void fn_0000bf74(int car, int model, int color)
     for (int k = 0; k < 5; k++)
         AT_S32(c, 0x1cc + k * 4) = G_S32(0x3eb7c);
 
+    /* Model slots: body, driver face, logo. */
     AT_S32(c, 0) = ((int *)G(0x470a0))[model]; /* slot 0x3f0f4 */
     AT_S32(c, 4) = ((int *)G(0x47218))[color]; /* slot 0x3f134 */
     AT_S32(c, 8) = ((int *)G(0x47258))[model]; /* slot 0x3f144 */
@@ -901,13 +988,14 @@ void fn_0000bf74(int car, int model, int color)
     ctl = G_S32(0x3e9b0) <= car ? -1 : car;
     AT_S32(c, 0x30) = ctl;
     if (G_U8(0x3f928) & 1) {
-        AT_S32(c, 0x30) = -1;
+        AT_S32(c, 0x30) = -1; /* attract race */
         ctl = -1;
     }
     if (G_S32(0x3f8c8) != 0) {
-        AT_S32(c, 0x30) = -1;
+        AT_S32(c, 0x30) = -1; /* all-AI build flag */
         ctl = -1;
     }
+    /* v = automatic gearbox: always for the AI, else the choice in the roster. */
     fab8 = G_U8(0x3fab8);
     if (fab8) {
         AT_S32(c, 0x30) = -2;
@@ -918,8 +1006,9 @@ void fn_0000bf74(int car, int model, int color)
         v = grid[car * 6 + 4];
     }
     AT_S32(c, 0x2c) = v;
-    AT_S32(c, 0x28) = 2;
+    AT_S32(c, 0x28) = 2; /* first gear (0 reverse, 1 neutral) */
 
+    /* Speed of each gear, from reverse and neutral up, in two tables. */
     AT_F32(c, 0x1e8) = -5.0f;
     AT_F32(c, 0x1ec) = 0.0f;
     AT_F32(c, 0x1f0) = 5.0f;
@@ -940,11 +1029,13 @@ void fn_0000bf74(int car, int model, int color)
     AT_F32(c, 0x22c) = 27.0f;
     memset(c + 0x2f8, 0, 0x3c);
 
+    /* Shape of the start tile: which way the grid faces. */
     w1 = G_S32(0x3f8a4);
     h1 = G_S32(0x3f8a0);
     tile = GRID_TILE[m0a184_clamp(G_S32(0x3f974), w1) * GRID_STRIDE + m0a184_clamp(G_S32(0x3f978), h1)];
 
-    /* Wheel / collision points (4 corners). */
+    /* Body outline, then the offset of each of the four wheels (+0x18 from 0x398 + wheel *
+     * 0x5c). */
     AT_F32(c, 0x278) = 37.0f;
     AT_F32(c, 0x280) = -10.0f;
     AT_F32(c, 0x288) = 28.0f;
@@ -973,6 +1064,7 @@ void fn_0000bf74(int car, int model, int color)
     AT_F32(c, 0x4c4) = 37.0f;
     AT_F32(c, 0x4c8) = -9.0f;
     AT_F32(c, 0x4cc) = -19.0f;
+    /* Drives forward, has hit nobody, no damage, not in a pit box, no nitro. */
     AT_S32(c, 0x120) = 1;
     AT_S32(c, 0x118) = -1;
     AT_S32(c, 0x114) = 0;
@@ -981,6 +1073,7 @@ void fn_0000bf74(int car, int model, int color)
     AT_S32(c, 0x74) = -1;
     AT_S32(c, 0x54) = 0;
     mode = MODE_CUR;
+    /* Three nitro charges for the police cars, and in Time Trial for car models 5, 9 and 10. */
     if (mode == MODE_B && AT_S32(c, 0x108) != 0)
         AT_S32(c, 0x54) = 3;
     if (mode == MODE_D && (unsigned)grid[car * 6] <= 10 && ((1u << grid[car * 6]) & 0x620))
@@ -989,6 +1082,7 @@ void fn_0000bf74(int car, int model, int color)
     AT_S32(c, 0x60) = 0;
     AT_S32(c, 0xf8) = 0;
 
+    /* Menu scene: at the origin, turned by 45 degrees. */
     if (fab8) {
         AT_F32(c, 0x2b0) = 0.0f;
         AT_F32(c, 0x2b4) = 0.0f;
@@ -999,12 +1093,15 @@ void fn_0000bf74(int car, int model, int color)
         int tmp;
 
         if (mode == MODE_E || mode == MODE_C) {
+            /* +0xf4 still holds the place in the start order given by the caller. Place 1 (the
+             * winner of the previous race) starts at the back. */
             m0a184_grid_slot(c, AT_S32(c, 0xf4) - NCARS - 1, tile);
         } else if (mode == MODE_B || mode == MODE_A || mode == MODE_D) {
             int p = G_S32(0x3e9ac);
 
             if (AT_S32(c, 0x108) == 0 && AT_S32(c, 0x10c) == 0 && p <= car) {
-                /* AI cars behind the players start spread along the racing line. */
+                /* CPU cars that are not players start spread along the racing line, each on the
+                 * first straight tile (type 1 or 2) from its share of the lap. */
                 int idx = ((car - p) * G_S32(0x3f948)) / (NCARS - p);
                 const float *pt = LINE_PTS + (idx + 1) * 2;
                 int xi, yi, t;
@@ -1021,6 +1118,8 @@ void fn_0000bf74(int car, int model, int color)
             } else {
                 int row;
 
+                /* Hot Pursuit: the chased cars in front, the police behind them. In the other
+                 * modes the players line up one after the other. */
                 if (AT_S32(c, 0x10c) != 0)
                     row = -car - 1;
                 else if (AT_S32(c, 0x108) != 0)
@@ -1030,6 +1129,8 @@ void fn_0000bf74(int car, int model, int color)
                 m0a184_grid_slot(c, row, tile);
             }
         }
+        /* Start from high up so that the ground search finds the top surface, then stand 5 above
+         * it. */
         AT_F32(c, 0x2b4) = 2000.0f;
         h = fn_0000d800(-1, AT_F32(c, 0x2b0), AT_F32(c, 0x2b4), AT_F32(c, 0x2b8), &tmp) + 5.0f;
         AT_F32(c, 0x2b4) = h;
@@ -1038,6 +1139,7 @@ void fn_0000bf74(int car, int model, int color)
     AT_S32(c, 0xf4) = 0;
     AT_S32(c, 0x24c) = 0;
     memcpy(c + 0x2bc, c + 0x2b0, 12);
+    /* Body, ground and all four wheels start at that height and place. */
     AT_F32(c, 0x274) = h;
     AT_S32(c, 0x64) = GRID_TILE[m0a184_clamp(AT_S32(c, 0x44), w1) * GRID_STRIDE +
                                 m0a184_clamp(AT_S32(c, 0x48), h1)];
@@ -1053,6 +1155,7 @@ void fn_0000bf74(int car, int model, int color)
     memcpy(c + 0x3f4, c + 0x2bc, 12);
     memcpy(c + 0x450, c + 0x2bc, 12);
     memcpy(c + 0x4ac, c + 0x2bc, 12);
+    /* Lap counters start at -1: crossing the start line for the first time begins lap 0. */
     AT_S32(c, 0x94) = 2;
     AT_S32(c, 0x98) = -1;
     AT_S32(c, 0x8c) = -1;
@@ -1064,11 +1167,13 @@ void fn_0000bf74(int car, int model, int color)
     AT_S32(c, 0xf4) = 0;
     AT_S32(c, 0x298) = 0;
     AT_S32(c, 0x29c) = 0;
-    AT_S32(c, 0xb8) = MODE_CUR == MODE_D ? G_S32(0x3f8d8) : 3599999; /* time limit (ms) */
+    AT_S32(c, 0xb8) = MODE_CUR == MODE_D ? G_S32(0x3f8d8) : 3599999; /* best lap so far, ms */
     AT_S32(c, 0xe8) = 0;
     AT_S32(c, 0xec) = 0;
     AT_S32(c, 0x11c) = 0;
     AT_S32(c, 0xa4) = 0;
+    /* Tile under the car, and the racing-line point there. +0x88 breaks ranking ties: until the
+     * cars move, the lower car number is ahead. */
     gx = (int)((AT_F32(c, 0x2b0) + 406.0f) / 812.0f);
     AT_S32(c, 0x44) = gx;
     gz = (int)((AT_F32(c, 0x2b8) + 406.0f) / 812.0f);
@@ -1081,7 +1186,8 @@ void fn_0000bf74(int car, int model, int color)
     fn_0000f9a8(car, ord);
 }
 
-/* 0x0000cc3c -- Car0_ResetPose: put car 0 at the origin, 37 units up, at rest */
+/* 0x0000cc3c -- Car0_ResetPose: put car 0 at the origin, 37 units up, at rest, for the menu
+ * scenes */
 void fn_0000cc3c(void)
 {
     uint8_t *c = CAR(0);
@@ -1129,15 +1235,16 @@ void fn_0000cd00(const char *name)
     fn_0000cfc8();
 }
 
-/* 0x0000cd64 -- Map_Read(path): parse <path>.map (w, h, then 4 w*h byte layers, columns mirrored):
- * racing-line order (cleared), road tiles, objects, heights (with checkpoint and start markers). */
+/* 0x0000cd64 -- Map_Read(path): parse <path>.map: width, height, then three layers of w*h bytes:
+ * road tiles, heights, object ids. Columns are stored mirrored. Also finds the start tile and
+ * the level crossings, which get a train each. */
 void fn_0000cd64(const char *path)
 {
     char buf[512];
     const uint8_t *d = NULL;
     const uint8_t *p;
     int w, h, x, y, n;
-    uint8_t *cp = G(0x47f98); /* slot 0x3f364: checkpoints, 0xac bytes each */
+    uint8_t *cp = G(0x47f98); /* slot 0x3f364: trains, 0xac bytes each, room for 3 */
 
     snprintf(buf, sizeof(buf), "%s.map", path);
     fn_00005784(&d, 0, buf);
@@ -1160,6 +1267,7 @@ void fn_0000cd64(const char *path)
         for (x = 0; x < w; x++)
             GRID_OBJ[y * GRID_STRIDE + (w - 1 - x)] = p[x] ? (uint8_t)(p[x] - 0x27) : 0;
 
+    /* No trains yet. 0x3f97c counts them. */
     for (int k = 0; k < 3; k++)
         AT_S32(cp + k * 0xac, 0x24) = 0;
     G_S32(0x3f97c) = 0;
@@ -1176,8 +1284,9 @@ void fn_0000cd64(const char *path)
             }
             hv = (uint8_t)(v - 15);
             GRID_HGT[y * GRID_STRIDE + cc] = hv;
-            if (hv == 0x0e) { /* checkpoint marker */
+            if (hv == 0x0e) { /* level crossing with a train */
                 uint8_t *e = cp + n * 0xac;
+                /* row, column, active, direction; drawn as the plain crossing object 0x0d */
                 AT_S32(e, 0) = y;
                 AT_S32(e, 4) = cc;
                 AT_S32(e, 0x24) = 1;
@@ -1204,13 +1313,14 @@ static int m0a184_order_at(int r, int c)
 }
 
 /* 0x0000cfc8 -- RacingLine_Build: walk the road from the start tile, numbering each tile in
- * GRID_ORDER and recording its centre in LINE_PTS; sets lap length, thirds and track bounds. */
+ * GRID_ORDER (start = 1) and recording it in LINE_PTS; sets the lap length, the two split points
+ * and the bounds and centre of the track (for the map view). */
 void fn_0000cfc8(void)
 {
     float *pts = LINE_PTS;
     int r = G_S32(0x3f974);
     int c = G_S32(0x3f978);
-    int d = G_S32(0x3e9d0);
+    int d = G_S32(0x3e9d0); /* race direction, +1 or -1 */
     int w1 = G_S32(0x3f8a4);
     int h1 = G_S32(0x3f8a0);
     int min_r = 1000, min_c = 1000, max_r = 0, max_c = 0;
@@ -1233,7 +1343,9 @@ void fn_0000cfc8(void)
         int prev = cur - 1;
         int nv;
 
-        /* Step to the neighbour that is not the previous tile, following the tile's road shape. */
+        /* Each tile has two open sides: leave by the one that does not hold the previous number.
+         * The first pass only numbers the start tile itself. On the second one prev is 0, which
+         * every unvisited tile matches, so the side tested first wins; that is what d decides. */
         switch (t) {
         case 1: /* straight along c */
             if (m0a184_order_at(r, c - d) == prev)
@@ -1247,31 +1359,31 @@ void fn_0000cfc8(void)
             else if (m0a184_order_at(r - d, c) == prev)
                 r += d;
             break;
-        case 3:
+        case 3: /* corner: c - 1 and r + 1 */
             if (m0a184_order_at(r, c - 1) == prev)
                 r++;
             else if (m0a184_order_at(r + 1, c) == prev)
                 c--;
             break;
-        case 4:
+        case 4: /* corner: c + 1 and r + 1 */
             if (m0a184_order_at(r, c + 1) == prev)
                 r++;
             else if (m0a184_order_at(r + 1, c) == prev)
                 c++;
             break;
-        case 5:
+        case 5: /* corner: c - 1 and r - 1 */
             if (m0a184_order_at(r, c - 1) == prev)
                 r--;
             else if (m0a184_order_at(r - 1, c) == prev)
                 c--;
             break;
-        case 6:
+        case 6: /* corner: c + 1 and r - 1 */
             if (m0a184_order_at(r, c + 1) == prev)
                 r--;
             else if (m0a184_order_at(r - 1, c) == prev)
                 c++;
             break;
-        case 7: /* crossings */
+        case 7: /* bridge crossings: go straight on */
         case 8:
             if (m0a184_order_at(r + 1, c) == prev)
                 r--;
@@ -1288,7 +1400,9 @@ void fn_0000cfc8(void)
 
         nv = cur + 1;
         if ((r | c) >= 0 && r <= w1 && c <= h1 && GRID_ORDER[r * GRID_STRIDE + c] == 1) {
-            /* Back at the start tile: the lap is closed. */
+            /* Back at the start tile: the lap is closed. The split times are taken at one and
+             * two thirds of it, moved one tile on if that tile is a crossing, which is driven
+             * twice. */
             int n = (uint8_t)nv - 1;
             int k;
 

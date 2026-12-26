@@ -11,6 +11,7 @@ import sys
 BLOCK = {0: (8, 8, 4), 1: (8, 4, 8), 2: (8, 4, 8), 3: (4, 4, 16), 4: (4, 4, 16), 5: (4, 4, 16), 6: (4, 4, 32)}
 
 
+# Top bit set: opaque RGB555; clear: 3-bit alpha and RGB444.
 def _rgb5a3(v):
     if v & 0x8000:
         r, g, b = (v >> 10) & 31, (v >> 5) & 31, v & 31
@@ -19,6 +20,8 @@ def _rgb5a3(v):
     return (r * 17, g * 17, b * 17, a << 5 | a << 2 | a >> 1)
 
 
+# Texels are stored in blocks (sizes in BLOCK), left to right and top to bottom; the image is
+# padded to whole blocks and put() drops the padding.
 def decode_image(fmt, w, h, d):
     bw, bh, bpp = BLOCK[fmt]
     out = bytearray(w * h * 4)
@@ -67,6 +70,7 @@ def decode_image(fmt, w, h, d):
 def decode_tpl(data):
     if data[:4] != b"\x00\x20\xaf\x30":
         raise ValueError("not a TPL")
+    # a table of (image header, palette header) offsets; no palette formats are handled
     n, toff = struct.unpack(">II", data[4:12])
     images = []
     for i in range(n):

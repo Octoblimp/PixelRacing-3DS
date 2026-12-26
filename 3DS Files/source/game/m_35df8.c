@@ -11,7 +11,9 @@
 
 /* ================================================================ language (language.m) */
 
-/* 0x00035df8 -- loads sys_msg_<lang>.txt and lang_<lang>.txt (falls back to ENG) */
+/* 0x00035df8 -- loads sys_msg_<lang>.txt (system messages, table 0x3f388, count 0x3fef0) and
+ * lang_<lang>.txt (game text, table 0x3f384, count 0x3feec); falls back to ENG. 1, or < 0 on
+ * error. */
 int fn_00035df8(void) {
     char name[64], lang[32];
     fn_00004414(lang);
@@ -28,7 +30,8 @@ int fn_00035df8(void) {
     return 1;
 }
 
-/* 0x00035eb4 -- splits a CRLF text resource into a table of 32-byte-rounded strings */
+/* 0x00035eb4 -- splits a CRLF text resource into a table of 32-byte-rounded strings; returns the
+ * number of lines, or -1 */
 int fn_00035eb4(const char *name, char ***lines) {
     char *buf = NULL;
     if (fn_000058b8(&buf, 0, name) < 0) return -1;
@@ -44,13 +47,14 @@ int fn_00035eb4(const char *name, char ***lines) {
         (*lines)[i] = s;
         memcpy(s, p, len);
         s[len] = 0;
-        p = cr + 2;
+        p = cr + 2;   /* past CR LF */
     }
     if (buf) fn_00005654(buf);
     return n;
 }
 
-/* 0x00035f88 -- LanguageItem(idx): string idx of the game text table */
+/* 0x00035f88 -- LanguageItem(idx): string idx of the game text table. The range check can never
+ * be true (it needs ||), so a bad idx is not caught. */
 const char *fn_00035f88(int idx) {
     if (idx < 0 && idx >= G_S32(0x3feec)) sys_log("assert: LanguageItem idx %d", idx);
     return (*(char ***)G_PTR(0x3f384))[idx];
@@ -63,7 +67,8 @@ void fn_000361a4(void) {
     strcpy((char *)G(0x3fef4), ios_save_dir());
 }
 
-/* 0x000361d4 -- SgWrite(name, data, size) */
+/* 0x000361d4 -- SgWrite(name, data, size): replaces the save file; 0 only when it cannot be
+ * opened */
 int fn_000361d4(const char *name, const void *data, int size) {
     char path[256];
     if (!G_U8(0x3fef4)) fn_000361a4();
@@ -124,15 +129,15 @@ int fn_00036330(const char *name) {
 
 /* ================================================================ sound (ndsp) */
 
-#define SND_IDS 64
-#define SND_CHANNELS 24
-#define SND_RATE_IOS 11025.0f   /* the OpenAL mixer rate the game asked for */
+#define SND_IDS 64              /* size of the game's own id tables */
+#define SND_CHANNELS 24         /* every channel ndsp has */
+#define SND_RATE_IOS 11025.0f   /* the OpenAL mixer rate the game asked for (unused) */
 
 typedef struct {
     int16_t *pcm;               /* linear memory, mono PCM16 */
     uint32_t nsamples;
-    float rate;
-    float gain, pitch;
+    float rate;                 /* of the file, Hz */
+    float gain, pitch;          /* set by the game, 1.0 = as recorded */
 } Snd;
 
 typedef struct {
@@ -141,12 +146,13 @@ typedef struct {
     ndspWaveBuf wb;
 } Chan;
 
-static bool s_snd_ok;
-static Snd s_snd[SND_IDS];
-static Chan s_chan[SND_CHANNELS];
+static bool s_snd_ok;               /* ndsp is up; everything here does nothing without it */
+static Snd s_snd[SND_IDS];          /* loaded sounds, by id */
+static Chan s_chan[SND_CHANNELS];   /* what each ndsp channel is doing */
 
 static float snd_effects_volume(void) { return G_F32(0x3f38c); }
 
+/* Sends a sound's volume and playback rate to the channel it is on. */
 static void snd_apply_mix(int ch, const Snd *s) {
     float v = s->gain * snd_effects_volume() * 2.0f; /* 2x: OpenAL output was louder than ndsp */
     if (v > 1.0f) v = 1.0f;
@@ -162,7 +168,8 @@ static void snd_apply_mix(int ch, const Snd *s) {
 }
 
 /* 0x00035fdc -- SoundInit (not found by Ghidra; called once from the tick): engine at
- * 11025 Hz, listener at (0,0,1), effects volume 0.25, music volume 1.0. */
+ * 11025 Hz, listener at (0,0,1), effects volume 0.25, music volume 1.0. Reports success even
+ * when ndsp is not available (no dumped DSP firmware), so the game runs without sound. */
 int fn_00035fdc(void) {
     G_F32(0x3f38c) = 0.25f;
     if (s_snd_ok) return 1;
@@ -181,6 +188,8 @@ int fn_00035fdc(void) {
     return 1;
 }
 
+/* Reads a PCM WAV into linear memory (the DSP reads physical memory) as mono 16-bit. Only the
+ * first channel of a stereo file is kept; the game's sounds are all mono. */
 static bool snd_load_wav(const char *path, Snd *s) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
@@ -190,6 +199,7 @@ static bool snd_load_wav(const char *path, Snd *s) {
     uint32_t rate = 11025;
     if (fread(hdr, 1, 12, f) == 12 && !memcmp(hdr, "RIFF", 4) && !memcmp(hdr + 8, "WAVE", 4)) {
         uint8_t ck[8];
+        /* Walk the chunks up to "data". Chunks are padded to an even size. */
         while (fread(ck, 1, 8, f) == 8) {
             uint32_t len = ck[4] | ck[5] << 8 | ck[6] << 16 | (uint32_t)ck[7] << 24;
             if (!memcmp(ck, "fmt ", 4)) {
@@ -207,12 +217,12 @@ static bool snd_load_wav(const char *path, Snd *s) {
                 if (!s->pcm) { free(raw); break; }
                 for (uint32_t i = 0; i < frames; i++) {
                     int v;
-                    if (bits == 8) v = (raw[i * chans] - 128) << 8;
+                    if (bits == 8) v = (raw[i * chans] - 128) << 8;   /* 8-bit WAV is unsigned */
                     else v = (int16_t)(raw[i * chans * 2] | raw[i * chans * 2 + 1] << 8);
                     s->pcm[i] = (int16_t)v;
                 }
                 free(raw);
-                DSP_FlushDataCache(s->pcm, frames * 2);
+                DSP_FlushDataCache(s->pcm, frames * 2);   /* the DSP does not see the CPU cache */
                 s->nsamples = frames;
                 s->rate = (float)rate;
                 ok = true;
@@ -256,6 +266,9 @@ static bool snd_channel_busy(int i) {
     return c->wb.status == NDSP_WBUF_QUEUED || c->wb.status == NDSP_WBUF_PLAYING;
 }
 
+/* Channel for sound `id`: the one it is already on (a sound has one voice, like its OpenAL
+ * source on iOS), else with `steal` a free one, else one playing a one-shot, so the engine and
+ * music loops survive. -1 when it is not playing and `steal` is false. */
 static int snd_channel_for(int id, bool steal) {
     for (int i = 0; i < SND_CHANNELS; i++)
         if (s_chan[i].id == id) return i;
@@ -309,7 +322,8 @@ void fn_0003611c(int id) { fn_000360e0(id); }
 /* 0x00036138 -- sound available */
 int fn_00036138(void) { return 1; }
 
-/* 0x0003613c -- gain of sound `id` = (a + b) / 16000 (times the effects volume) */
+/* 0x0003613c -- gain of sound `id` = (a + b) / 16000 (times the effects volume). a and b are
+ * left and right volumes; like on iOS they are only summed, there is no panning. */
 void fn_0003613c(int id, int a, int b) {
     if (id < 0 || id >= SND_IDS) return;
     s_snd[id].gain = (float)(a + b) / 16000.0f;

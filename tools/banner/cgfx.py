@@ -79,7 +79,7 @@ import numpy as np
 CAMERA_Z = 44.786        # HOME Menu banner camera: (0, 1, 44.786), yfov 30
 CAMERA_Y = 1.0
 CAMERA_FOV = 30.0
-CGFX_LIMIT = 0x80000
+CGFX_LIMIT = 0x80000      # the HOME Menu takes only smaller files
 
 # --------------------------------------------------------------------------
 # CGFX writer
@@ -98,12 +98,15 @@ CGFX_LIMIT = 0x80000
 # the IMAG block with the vertex, index and texel data.
 
 
+# Raw bytes for the IMAG block (vertices, indices, texels) and the alignment they need.
 class Blob:
     def __init__(self, data, align=16):
         self.data = bytes(data)
         self.align = align
 
 
+# Nodes that point at each other (texture info and sampler, the model and its meshes, bones) are
+# made empty or in part first and get their fields by calling __init__ again.
 class Node:
     def __init__(self, fields, tag=""):
         self.tag = tag
@@ -121,6 +124,7 @@ class Node:
         assert self.size % 4 == 0, (tag, self.size)
 
 
+# Bytes each field kind takes in its node ("x" and "vec" depend on the value).
 FIXED = {"i": 4, "I": 4, "f": 4, "h": 2, "H": 2, "b": 1, "B": 1, "?": 1,
          "sig": 4, "str": 4, "ptr": 4, "ref": 4,
          "list": 8, "ilist": 8, "dict": 8, "blob": 8}
@@ -134,6 +138,7 @@ def field_size(kind, val):
     return FIXED[kind]
 
 
+# The node a field lays out, or None (scalars, and "ref", which only points).
 def owned(kind, val):
     if kind == "ptr":
         return val
@@ -149,10 +154,14 @@ class _PNode:
     pass
 
 
+# Bit 0 is the lowest bit of the first character.
 def _bit(name, bit):
     return (ord(name[bit // 8]) >> (bit & 7)) & 1
 
 
+# Walk down while the tested bit number falls; a link that does not fall points back up at the
+# match. Returns that node and the one before it; `minbit` stops the walk where a new node that
+# tests that bit belongs.
 def _lookup(root, length, name, minbit=-1):
     name = name.ljust(length, "\0")
     cur = root
@@ -194,6 +203,8 @@ def patricia(names):
     return out
 
 
+# The DICT node for [(name, Node)]: a nameless root entry, then one 16-byte entry per name (tested
+# bit, left / right entry index, name, data).
 def make_dict(entries):
     names = [n for n, _ in entries]
     assert len(set(names)) == len(names), names
@@ -206,6 +217,8 @@ def make_dict(entries):
     return Node(fields, "DICT")
 
 
+# Lay out the tree under the DATA node and return the file's bytes: header (0x14), DATA with its
+# strings at the end, IMAG.
 def write_cgfx(data_node):
     order = []
 
@@ -223,6 +236,7 @@ def write_cgfx(data_node):
     order.append(data_node)
     end = layout(data_node, 0x14 + data_node.size)
 
+    # string pool (each string once) and IMAG placement
     strings, blobs = {}, []
     pool = bytearray()
     for node in order:
@@ -248,6 +262,7 @@ def write_cgfx(data_node):
     buf = bytearray(total)
     struct.pack_into("<4sHHIII", buf, 0, b"CGFX", 0xFEFF, 0x14, 0x5000000, total, 2)
 
+    # a self-relative pointer at p; 0 is null
     def rel(p, target):
         struct.pack_into("<i", buf, p, 0 if target is None else target - p)
 
@@ -287,12 +302,14 @@ def write_cgfx(data_node):
 
 IDENTITY34 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]
 
+# PICA texture format numbers, and the (GL format, GL type) pair a TXOB stores beside them.
 TEX_RGBA5551, TEX_RGB565, TEX_RGBA4 = 2, 3, 4
 GL_FORMAT = {TEX_RGBA5551: (0x6752, 0x8034), TEX_RGB565: (0x6754, 0x8363),
              TEX_RGBA4: (0x6752, 0x8033)}
 TEX_NAMES = {TEX_RGBA5551: "RGBA5551", TEX_RGB565: "RGB565", TEX_RGBA4: "RGBA4"}
 
-# bone flags
+# bone flags: what is trivial about the transform (whole, translation, rotation, scale), then
+# whether the bone is drawn from and which of its matrices are to be computed
 B_IDENTITY, B_T0, B_R0, B_S1, B_UNIFORM = 1, 2, 4, 8, 16
 B_RENDER, B_LOCAL, B_WORLD = 64, 128, 256
 
@@ -312,6 +329,7 @@ MATERIAL_COLORS = ["Emission", "Ambient", "Diffuse", "Specular0", "Specular1",
                    "Constant4", "Constant5"]
 
 
+# Z-order position of each pixel (row by row) of an 8 x 8 tile, the PICA's texel order.
 def morton8():
     m = np.zeros(64, int)
     for y in range(8):
@@ -409,6 +427,7 @@ def unswizzle(raw, w, h, fmt):
     return out.astype(np.uint8)
 
 
+# Texture names by node: a material's texture reference stores the name beside the pointer.
 _TXOB_NAMES = {}
 
 
@@ -416,6 +435,7 @@ def txob_name(txob):
     return _TXOB_NAMES[id(txob)]
 
 
+# A TXOB with a single mip level; the texel blob is 128-aligned.
 def image_texture(name, rgba, fmt):
     h, w = rgba.shape[:2]
     image = Node([("i", h), ("i", w), ("blob", Blob(swizzle(rgba, fmt), 128)),
@@ -428,6 +448,7 @@ def image_texture(name, rgba, fmt):
     return tx
 
 
+# A 0..1 colour as four byte fields / as one little-endian RGBA word.
 def color_bytes(c):
     return [("B", min(255, int(round(v * 255)))) for v in c]
 
@@ -448,6 +469,8 @@ def material(name, txob, mode, const=(1.0, 1.0, 1.0, 1.0)):
     animation of MaterialColor.Constant0 can change)."""
     assert mode in MODES, mode
     translucent = mode == "blend"
+    # PICA commands for texture unit 0 (value, header, further values): its type (0x8E), then
+    # 0x81..0x8A: border colour, size, filter and wrap, address. 0x2206 = linear, repeat both ways.
     cmds = [0, 0x1008E, 0xFF000000, 0x809F0081, 0, 0x2206] + [0] * 8
     texinfo = Node([], "TEXI")
     reftex = Node([("I", 0x20000004), ("sig", b"TXOB"), ("i", 0x5000000), ("str", ""),
@@ -460,6 +483,8 @@ def material(name, txob, mode, const=(1.0, 1.0, 1.0, 1.0)):
     shader = Node([("I", 0x80000001), ("sig", b"SHDR"), ("i", 0x5000000), ("str", ""),
                    ("dict", []), ("str", "DefaultShader"), ("x", 4)], "SHDR")
     light_table = Node([("i", 0)] * 6, "LIGHTTABLE")
+    # Sources: 3 = texture 0, 0xE = constant, 0xF = previous stage. Combiner: 0 = replace,
+    # 1 = modulate. The 0x804F.... words are the PICA command headers of the stages' registers.
     tev = []
     for i in range(6):
         if i == 0:      # rgb = texture 0; alpha = texture 0 (x constant 0 when blending)
@@ -477,6 +502,7 @@ def material(name, txob, mode, const=(1.0, 1.0, 1.0, 1.0)):
                       ("I", 0xFF000000), ("I", 0xF00FD), ("I", 0), ("I", 0x200E0),
                       ("I", 0x400), ("I", 0x201C3)], "FSHADER")
 
+    # in MATERIAL_COLORS order; stored as floats and again as bytes
     colors = [(0, 0, 0, 0), (0, 0, 0, 1), (1, 1, 1, 1), (1, 1, 1, 0), (0, 0, 0, 0),
               tuple(const)] + [(0, 0, 0, 0)] * 5
     if translucent:     # SrcAlpha, InvSrcAlpha for colour and alpha
@@ -531,6 +557,7 @@ def material_members(name):
     return out
 
 
+# The member name a material colour animation binds to.
 def material_color_path(mat, color="Constant0"):
     return 'Materials["%s"].MaterialColor.%s' % (mat, color)
 
@@ -541,6 +568,8 @@ def shape(name, verts, indices, bone):
     lo, hi = verts[0].min(0), verts[0].max(0)
     obb = Node([("I", 0x80000000), ("vec", list((lo + hi) / 2)),
                 ("vec", [1, 0, 0, 0, 1, 0, 0, 0, 1]), ("vec", list(hi - lo))], "OBB")
+    # Vertex streams: usage 0 = position, 4 = texture coordinate 0; 0x1406 is GL_FLOAT, 0x1403
+    # GL_UNSIGNED_SHORT. The last field is the offset in the 20-byte vertex.
     pos = Node([("I", 0x40000001), ("i", 0), ("i", 0), ("i", 0), ("i", 0), ("blob", None),
                 ("i", 0), ("i", 0), ("i", 0x1406), ("i", 3), ("f", 1.0), ("i", 0)], "VS")
     uv = Node([("I", 0x40000001), ("i", 4), ("i", 0), ("i", 0), ("i", 0), ("blob", None),
@@ -558,6 +587,7 @@ def shape(name, verts, indices, bone):
                  ("list", [ivs]), ("i", 0)], "SHAPE")
 
 
+# The first half of a bone; finish_bone() adds the rest once every bone it links to exists.
 def bone_node(name, flags, joint, parent):
     return Node([("str", name), ("I", flags), ("i", joint), ("i", parent)], "BONE")
 
@@ -607,6 +637,7 @@ def as_keys(keys):
     return out
 
 
+# Two equal keys: a component that does not move.
 def const_keys(value, frames):
     return [(0.0, float(value), 0.0, 0.0), (float(frames), float(value), 0.0, 0.0)]
 
@@ -621,11 +652,13 @@ def curve_node(keys, frames):
     return Node(fields, "CURVE")
 
 
+# One DICT entry of a CANM: the bone or material colour at `path`, a curve per component.
 def member_anim(path, prim, curves, frames):
     return (path, Node([("I", 0), ("str", path), ("I", prim)]
                        + [("ptr", curve_node(c, frames)) for c in curves], "MEMBERANIM"))
 
 
+# The animation itself; `target` is the model's AnimGroup it drives.
 def canm(target, frames, members):
     return Node([("sig", b"CANM"), ("I", CANM_REVISION), ("str", "COMMON"), ("str", target),
                  ("I", LOOP_REPEAT), ("f", float(frames)), ("dict", members), ("dict", [])],
@@ -636,6 +669,7 @@ def canm(target, frames, members):
 # The model
 
 
+# Bone j's world translation: the sum up to the root.
 def bone_world(scene, j):
     t = np.zeros(3)
     while j >= 0:
@@ -659,6 +693,7 @@ def build_cgfx(scene, animate=True):
     textures = [(name, image_texture(name, rgba, fmt)) for name, rgba, fmt in scene["textures"]]
     tex = dict(textures)
 
+    # one material, shape and mesh per scene mesh, all under the same index
     cmdl = Node([], "CMDL")
     mats, meshes, shapes = [], [], []
     for i, m in enumerate(scene["meshes"]):
@@ -670,6 +705,8 @@ def build_cgfx(scene, animate=True):
                             ("dict", []), ("i", i), ("i", i), ("ref", cmdl), ("?", True),
                             ("B", 0), ("H", 65535), ("x", 72), ("str", bone_name)], "MESH"))
 
+    # Skeleton. T0 / IDENTITY promise the runtime a zero translation, so a bone that is moved, at
+    # rest or by the animation, must not have them.
     sb = scene["bones"]
     assert sb[0]["parent"] == -1 and all(b["parent"] == 0 for b in sb[1:]), \
         "one root with every other bone under it"
@@ -693,6 +730,8 @@ def build_cgfx(scene, animate=True):
                      ("dict", [(b["name"], n) for b, n in zip(sb, bones)]),
                      ("ref", root), ("i", 0), ("i", 2)], "SKELETON")   # flags as the template's
 
+    # AnimGroups: the model's list of everything an animation may bind to. The numbers (struct
+    # offsets, sizes, types) are the ones pycgfx writes.
     def group(name, flags, mtype, members, blendops, timing):
         return (name, Node([("I", 0x80000000), ("i", flags), ("str", name), ("i", mtype),
                             ("dict", members), ("ilist", blendops), ("i", timing)], "ANIMGROUP"))
@@ -721,6 +760,7 @@ def build_cgfx(scene, animate=True):
                    ("list", meshes), ("dict", mats), ("list", shapes), ("dict", []),
                    ("i", 1), ("i", 0), ("i", 0), ("ptr", skeleton)], "CMDL")
 
+    # a member needs all its components: those without keys get a constant curve
     skel_anims, mat_anims = [], []
     if animate:
         frames = scene["frames"]
@@ -761,6 +801,8 @@ DATA_DICTS = ["models", "textures", "luts", "materials", "shaders", "cameras", "
               "visibility_anims", "camera_anims", "light_anims", "emitters"]
 
 
+# Bounds-checked access to the file. Every method takes a file offset; pointers are resolved to
+# file offsets, null to None.
 class Reader:
     def __init__(self, data):
         self.d = data
@@ -842,6 +884,8 @@ def dict_find(ents, name):
     return nxt[3]
 
 
+# The parse_* functions below read one struct each at offset o, laid out as the writer above makes
+# it, and assert whatever this writer never varies.
 def parse_curve(r, o):
     start, end = r.f32(o, 2)
     pre, post = r.d[o + 8], r.d[o + 9]
@@ -895,6 +939,7 @@ def parse_material(r, o):
     m["texture"] = r.str(reftex + 0x18)
     m["texture_off"] = r.ptr(reftex + 0x1C)
     fs = r.ptr(o + 0x288)
+    # TEV stages are 28 bytes each and start at +0x2C; the alpha test follows the six
     st = fs + 0x2C                                   # TEV stage 0
     m["tev_const"] = r.u32(st)
     src = r.u32(st + 4)
@@ -971,6 +1016,7 @@ def parse_model(r, o):
     return mdl
 
 
+# The whole file as a dict: size, data_end, imag, dict_names, model, textures, texture_offs, anims.
 def parse_cgfx(data):
     r = Reader(data)
     magic, bom, hsize, rev, size, nsec = struct.unpack_from("<4sHHIII", data, 0)
@@ -1124,6 +1170,7 @@ def _sample(tex, u, v):
     fx, fy = (x - x0)[:, None], (y - y0)[:, None]
     t = tex.astype(np.float64)
 
+    # texel fetch with wrap-around
     def at(yy, xx):
         return t[yy % h, xx % w]
     return (at(y0, x0) * (1 - fx) * (1 - fy) + at(y0, x0 + 1) * fx * (1 - fy)
@@ -1137,6 +1184,7 @@ def render(g, frame, width=400, height=240, ss=2, background=(0, 0, 0)):
     W, H = width * ss, height * ss
     focal = (H / 2) / math.tan(math.radians(CAMERA_FOV / 2))
     color = np.zeros((H, W, 3)) + np.array(background, float)
+    # world z of what is drawn so far (the camera looks down -z: larger is nearer)
     depth = np.full((H, W), -np.inf)
     mdl = g["model"]
     world, consts = pose(g, frame)
@@ -1159,6 +1207,7 @@ def render(g, frame, width=400, height=240, ss=2, background=(0, 0, 0)):
             if x0 >= x1 or y0 >= y1:
                 continue
             px, py = xs[y0:y1, x0:x1] + 0.5, ys[y0:y1, x0:x1] + 0.5
+            # barycentric weights of every pixel centre in the triangle's box
             d = (sx[b] - sx[a]) * (sy[c] - sy[a]) - (sx[c] - sx[a]) * (sy[b] - sy[a])
             if abs(d) < 1e-12:
                 continue

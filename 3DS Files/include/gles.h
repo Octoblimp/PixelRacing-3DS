@@ -193,8 +193,9 @@ typedef enum { GFX_SCREEN_TOP = 0, GFX_SCREEN_BOTTOM = 1 } GfxScreen;
 
 void gfxGL_Init(void);
 void gfxGL_Exit(void);
-/* Frame bracket: everything the game draws between these goes to `screen`. */
+/* Starts recording a frame, on the top screen; gfxGL_EndFrame sends it to the GPU. */
 void gfxGL_BeginFrame(void);
+/* Draws go to `screen` from here on; also resets the viewport to the whole screen. */
 void gfxGL_SetScreen(GfxScreen screen);
 /* Drop what was drawn since gfxGL_BeginFrame (a game tick whose picture is not shown). */
 void gfxGL_DiscardDraws(void);

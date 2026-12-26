@@ -24,11 +24,13 @@ import struct
 import sys
 from collections import defaultdict
 
-HEADER = 0x20
-VSIZE = 0x24
-EPS_AREA = 1e-4
+HEADER = 0x20         # magic, version, vertex count
+VSIZE = 0x24          # bone, position, normal, uv
+EPS_AREA = 1e-4       # doubled area below which a piece is dropped
 
 
+# (everything before the vertices, triangles as three (bone, (x y z nx ny nz u v))). The word at
+# 0x18 is read as a node count; every file has 1 there, which puts the vertices at 0x60.
 def parse(data):
     if data[:3] != b"SMD":
         raise ValueError("not an SMD .bin")
@@ -44,6 +46,7 @@ def parse(data):
     return data[:off], tris
 
 
+# The file again, with the vertex count brought up to date.
 def build(head, tris):
     out = bytearray(head)
     struct.pack_into("<i", out, 0x1C, len(tris) * 3)
@@ -67,6 +70,7 @@ def plane_key(tri):
     return None
 
 
+# Twice the signed area: positive when counter-clockwise.
 def area2(poly):
     return sum(poly[i][0] * poly[(i + 1) % len(poly)][1] - poly[(i + 1) % len(poly)][0] * poly[i][1]
                for i in range(len(poly)))
@@ -108,6 +112,7 @@ def subtract(pieces, cut):
     return out
 
 
+# The triangle in 2D without axis `ax`, and the two axes kept.
 def project(tri, ax):
     o = [i for i in range(3) if i != ax]
     pts = [(f[o[0]], f[o[1]]) for _, f in tri]
@@ -124,6 +129,7 @@ def bbox(pts):
     return min(xs), max(xs), min(ys), max(ys)
 
 
+# Boxes that only touch do not count.
 def bbox_hit(a, b):
     return a[0] < b[1] - 1e-6 and b[0] < a[1] - 1e-6 and a[2] < b[3] - 1e-6 and b[2] < a[3] - 1e-6
 
@@ -192,6 +198,7 @@ def dedupe(data, earlier=()):
         else:
             for piece in pieces:
                 out.extend(rebuild(tri, k[0], o, piece))
+        # the whole triangle hides later ones: what it lost was covered already
         covers[k].append((bb, tp))
     return build(head, out), len(tris), len(out)
 

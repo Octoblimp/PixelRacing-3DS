@@ -3,10 +3,7 @@
  *
  * Steering reaches the game through its own tilt input (game_main.c feed_steering), so the
  * Circle Pad, the D-pad and the tilt all go through the game's steering code and its per-car
- * handling, exactly as the iPhone's accelerometer did.
- *
- * Build 10 and earlier had a bottom-screen menu on SELECT for these; build 11 moved them into
- * the game's own Options screen. */
+ * handling, exactly as the iPhone's accelerometer did. */
 #include <3ds.h>
 #include <math.h>
 #include <stdio.h>
@@ -18,6 +15,8 @@
 
 /* ---------------------------------------------------------------- settings */
 
+/* Buttons that can be given to an action. The index is what controls.cfg stores and what the
+ * BTN_ values and opt_menu.c's icon table follow, so the order must not change. */
 static const struct {
     const char *name;
     uint32_t key;
@@ -29,6 +28,7 @@ static const struct {
 #define NBUTTONS (int)(sizeof k_buttons / sizeof k_buttons[0])
 enum { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_L, BTN_R, BTN_ZL, BTN_ZR };
 
+/* Units are in controls.h. */
 static const Controls k_default = {
     .steer = STEER_PAD,
     .stick_sens = 100,
@@ -43,7 +43,7 @@ static const Controls k_default = {
     .hud_depth = 0,
 };
 
-static Controls s_c, s_saved;
+static Controls s_c, s_saved;   /* in use; as last written to the file */
 
 const Controls *controls_get(void) { return &s_c; }
 
@@ -58,9 +58,10 @@ static bool button_ok(int b) {
     return b >= 0 && b < NBUTTONS && (!k_buttons[b].n3ds_only || sys_is_new3ds());
 }
 
-/* Returns false if gas, brake or nitro had to go back to the defaults. Each action needs a
- * button of its own: one button on both gas and brake presses both, and the game reads the
- * brake at a standstill as reverse (fn_0002bf68), so the car could only reverse (build 5). */
+/* Clamps every setting to its range. Returns false if gas, brake or nitro had to go back to the
+ * defaults. Each action needs a button of its own: one button on both gas and brake presses
+ * both, and the game reads the brake at a standstill as reverse (fn_0002bf68), so the car could
+ * only reverse. */
 static bool sanitize(Controls *c) {
     c->steer = c->steer == STEER_TILT ? STEER_TILT : STEER_PAD;
     c->stick_sens = clampi(c->stick_sens, 50, 200);
@@ -84,6 +85,8 @@ static void cfg_path(char *buf, size_t n) { snprintf(buf, n, "%s/controls.cfg", 
 
 static void save(void);
 
+/* controls.cfg is "key value" lines. Missing keys keep their default, unknown ones are
+ * skipped. */
 static void load(void) {
     s_c = k_default;
     char path[96];
@@ -146,18 +149,16 @@ void controls_init(void) {
 
 /* ---------------------------------------------------------------- steering */
 
+/* D-pad steering as it ramps up; last good tilt value. Both -1..1. */
 static float s_dpad, s_tilt_last;
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-/* Tilt: the console's roll about the axis through the screen, from the gravity direction in
- * the screen plane, so it reads the same however far back the console is tipped. Full lock at
- * tilt_range degrees, with 2 degrees of dead zone in the middle. */
 /* Tilt = how far the console's left-right axis dips below level, asin(g.x / |g|), the same
  * measure as the iPhone version (its accelerometer's long axis). It means the same however far
- * back the console is held. (Build 5 used the turn on the screen plane, atan2(x, -y), which
- * grows without bound as the console leans back: at 60 degrees back a 20 degree tilt read as
- * 30. Recorded on hardware, 2026-11-12.) */
+ * back the console is held. The turn on the screen plane, atan2(x, -y), does not: it grows as
+ * the console leans back (at 60 degrees back a 20 degree tilt reads as 30 on hardware).
+ * Returns -1..1: full lock at tilt_range degrees, 2 degrees of dead zone in the middle. */
 static float tilt_steer(void) {
     float g[3];
     input_accel_g(g);
@@ -174,6 +175,8 @@ static bool s_tilting; /* this tick's steering came from the tilt of the console
 
 bool controls_tilting(void) { return s_tilting; }
 
+/* This tick's steering, -1 (left) .. 1. The D-pad wins, then the Circle Pad, then the tilt:
+ * with tilt steering on the pad still works and overrides it. */
 static float steer_now(void) {
     s_tilting = false;
     uint32_t held = input_held();
@@ -190,6 +193,7 @@ static float steer_now(void) {
     input_circle(&x, &y);
     float dz = (float)s_c.stick_dz / 100.0f, outer = 0.95f; /* the pad rarely reads past ~0.95 */
     float a = fabsf(x), stick = 0.0f;
+    /* Start from 0 at the edge of the dead zone, so there is no jump there. */
     if (a > dz) {
         stick = clampf((a - dz) / (outer - dz) * (float)s_c.stick_sens / 100.0f, 0.0f, 1.0f);
         if (x < 0.0f) stick = -stick;
@@ -215,6 +219,7 @@ const char *controls_button_name(int choice) {
     return choice >= 0 && choice < NBUTTONS ? k_buttons[choice].name : "?";
 }
 
+/* Next (dir 1) or previous (-1) button that this console has. */
 static int next_button(int cur, int dir) {
     for (int i = 0; i < NBUTTONS; i++) {
         cur = (cur + dir + NBUTTONS) % NBUTTONS;
@@ -234,6 +239,7 @@ void controls_cycle_button(int action, int dir) {
     *which = nb;
 }
 
+/* Defaults for the Controls page only: the 3D page's settings are kept. */
 void controls_reset(void) {
     Controls c = k_default;
     c.stereo_depth = s_c.stereo_depth;
@@ -264,6 +270,8 @@ static uint8_t *font_entry(void) { return (uint8_t *)G(0x4060c) + FONT_TEX * 0x2
 /* width in pixels of `s` with glyphs `sz` pixels square */
 static float text_w(const char *s, float sz) { return (float)strlen(s) * (sz + 1.0f) - 1.0f; }
 
+/* One string at (x, y) in pixels, two triangles per glyph. The font has no lower case, so
+ * letters are drawn as capitals. The 0.1001 step (cells are 0.1) is fn_00023808's. */
 static void text_pass(float x, float y, const char *s, float sz, float r, float g, float b) {
     float su = AT_F32(font_entry(), 0x14), sv = AT_F32(font_entry(), 0x18);
     static float pos[MAX_CHARS * 12], tc[MAX_CHARS * 12];
@@ -291,6 +299,7 @@ static void text_pass(float x, float y, const char *s, float sz, float r, float 
     glDrawArrays(GL_TRIANGLES, 0, n * 6);
 }
 
+/* Text with its shadow, one pixel down and to the right. */
 static void text(float x, float y, const char *s, float sz, float r, float g, float b) {
     GLuint tex = AT_U32(font_entry(), 0);
     if (!tex) return; /* the font isn't loaded yet (only very early at boot) */
@@ -320,6 +329,8 @@ void hud_bottom_begin(float gx, float gy, float px, float py, float scale) {
      * their shape. The modelview is the game's 2D one (a plain scale, fn_00004e68). */
     float mv[16];
     glGetFloatv(GL_MODELVIEW_MATRIX, mv);
+    /* kx, ky: layout units -> GL units. (x, y) is the layout point (gx, gy) in GL units and
+     * has to land on pixel (px, py), which gives the ortho's left (l) and top (t). */
     float kx = mv[0] * (float)G_S32(0x40368) / 640.0f, ky = mv[5] * (float)G_S32(0x40374) / 480.0f;
     float x = kx * gx + mv[12], y = ky * gy + mv[13];
     float sx = scale / kx, sy = scale / ky;
@@ -340,12 +351,14 @@ void hud_bottom_end(void) {
     gfxGL_ScreenPop();
 }
 
+/* Draws what the bottom screen needs this frame besides the race gauges: the idle logo when
+ * the game drew none, the wireless panel or status, and the steering meter. */
 void controls_bottom_draw(bool meter) {
     bool hud = s_hud_bottom;
     s_hud_bottom = false;
     if (!hud) gfxGL_DrawBottomIdle();
     /* the Wireless panel or a status line (net_lobby.c) */
-    if (ng_bottom_draw()) G_S32(0x40608) = -1;
+    if (ng_bottom_draw()) G_S32(0x40608) = -1; /* see the end of this function */
     if (!meter) return;
     /* the Controls page: a live steering meter, to try the settings before racing */
     gfxGL_OverlayBegin(GFX_SCREEN_BOTTOM);

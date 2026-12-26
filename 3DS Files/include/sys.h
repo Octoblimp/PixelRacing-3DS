@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Implemented by the game (src/game) or by the model viewer (tools/modelview). */
+/* Implemented by the game (source/game) or by the model viewer (tools/modelview). */
 void app_init(void);
 /* One 60 Hz simulation tick; `render` is true on the tick whose output is presented. */
 void app_tick(bool render);
@@ -12,9 +12,10 @@ void app_exit(void);
 bool sys_is_new3ds(void);
 /* True when running as the installed CIA (not the .3dsx). */
 bool sys_is_cia(void);
-/* Application memory region in bytes (64/80/96/124 MB depending on model and launch). */
+/* Application memory region in bytes. The CIA gets 64 MB on Old 3DS and 178 MB on New 3DS
+ * (meta/app.rsf); a .3dsx gets what its launcher has. */
 uint32_t sys_app_mem(void);
-/* Presented frames per second: 60 on New 3DS, 30 on Old 3DS (simulation stays at 60 Hz). */
+/* Target frames per second: 60 on New 3DS, 30 on Old 3DS (simulation stays at 60 Hz). */
 int sys_render_hz(void);
 /* Milliseconds since boot. */
 uint32_t sys_ms(void);
@@ -30,7 +31,8 @@ void sys_stage(const char *what);
 /* True when the debug log is on (config.txt); the debug-only test hooks check it too. */
 bool sys_debug(void);
 
-/* What heapcfg.c asked the kernel for at boot and what it got (bytes). */
+/* What heapcfg.c had to share out at boot (avail) and what the linear and malloc heaps got, in
+ * bytes; linear_tries counts the attempts at the linear heap. */
 typedef struct {
     uint32_t avail, linear, heap, linear_tries;
 } HeapInfo;

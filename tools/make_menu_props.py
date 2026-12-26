@@ -21,7 +21,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pngio  # noqa: E402
 
-VOX = 5.0
+VOX = 5.0      # cube edge, game units
 
 # colour name -> RGB
 COLORS = {
@@ -125,6 +125,7 @@ def build(grid, depth, raised=1):
             d = depth + (2 * raised if ch.isupper() else 0)
             for k in range(d):
                 cells[(x, k - (d - 1) / 2.0, h - 1 - y)] = col
+    # tiles run from the top of the texture in this order
     keys = sorted(set(cells.values()), key=lambda c: "wgdkrcbey".index(c))
     tile = {c: i for i, c in enumerate(keys)}
     ntiles = len(keys)
@@ -164,6 +165,7 @@ def build(grid, depth, raised=1):
     return tris, keys, pot
 
 
+# One node, no animation, the placeholder material name "a": the layout in docs/formats/models.md.
 def write_bin(path, tris):
     out = bytearray(b"SMD Reference bin File  ")
     out += struct.pack("<ii", 1, len(tris) * 3)
@@ -177,6 +179,7 @@ def write_bin(path, tris):
     open(path, "wb").write(out)
 
 
+# The tiles in a 16-wide column, black down to the power-of-two height.
 def write_png(path, keys, pot):
     rgba = []
     for c in keys:
@@ -188,6 +191,7 @@ def write_png(path, keys, pot):
     pngio.write_png(path, 16, pot, bytes(flat))
 
 
+# file name -> (grid, depth in cubes)
 PROPS = {
     "opt_3d": (THREE_D, 2),
     "opt_pad": (PAD, 2),

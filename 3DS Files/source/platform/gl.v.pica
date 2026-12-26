@@ -6,6 +6,7 @@
 ;               ramp texture (gfx_c3d.c set_fog); fog off = (1, 0)
 ; One light (GL_LIGHT0), position in eye space (w = 0 directional). Normals are normalised
 ; after the modelView transform, so GL_SHORT/GL_BYTE normals need no scaling.
+; Matrices are stored one row per register, so a product is one dp4 per component.
 
 .fvec projection[4], modelView[4], texMtx[4]
 .fvec curColor, lightPos, lightAmb, lightDif, lightFlag, tcFlip, fogParam
@@ -49,7 +50,7 @@
 	dp4 r3.y, texMtx[1], r2
 	mul r3.y, tcFlip.y, r3.y
 	add r3.y, tcFlip.x, r3.y
-	mov r3.zw, consts.xy
+	mov r3.zw, consts.xy ; z = 0, w = 1
 	mov outtc0, r3
 
 	; fog factor from the eye-space depth

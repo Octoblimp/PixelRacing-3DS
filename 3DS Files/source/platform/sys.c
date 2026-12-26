@@ -1,9 +1,10 @@
 /* Boot and main loop.
  *
  * The iOS build ran drawFrame from a CADisplayLink at 60 Hz and inside it stepped the game
- * `60 / fps` times, rendering only on the last step. The 3DS keeps that shape: the loop is
- * paced by the GPU vsync (C3D_FRAME_SYNCDRAW in gfxGL_EndFrame), and each presented frame runs
- * 1 tick on New 3DS (60 fps) or 2 ticks on Old 3DS (30 fps). */
+ * `60 / fps` times, rendering only on the last step. The 3DS keeps that shape. The render
+ * path waits for the vsync and for the GPU (gfx_c3d.c), which paces the loop, and each presented
+ * frame runs as many 60 Hz ticks as real time has passed (ticks_due): normally 1 at 60 fps, 2 at
+ * 30 fps. Only the last tick of a frame is drawn. */
 #include <3ds.h>
 #include <malloc.h>
 #include <stdarg.h>
@@ -15,10 +16,10 @@
 #include "controls.h"
 
 static bool s_quit, s_n3ds;
-static u64 s_t0;
+static u64 s_t0;                            /* system tick at boot, the zero of sys_ms */
 static LightLock s_log_lock;
-static volatile const char *s_stage = "boot";
-static volatile u32 s_frames_done;
+static volatile const char *s_stage = "boot";   /* what the main loop is doing, for the watchdog */
+static volatile u32 s_frames_done;   /* counts up; the watchdog looks for changes */
 
 bool sys_is_new3ds(void) { return s_n3ds; }
 uint32_t sys_app_mem(void) { return osGetMemRegionSize(MEMREGION_APPLICATION); }
@@ -42,7 +43,8 @@ static bool is_cia(void) {
 bool sys_is_cia(void) { return is_cia(); }
 
 /* Settings file on the SD card, written with the defaults on first boot so it can be found
- * and edited on a PC: "debug_log 1" turns the debug log on (off by default). */
+ * and edited on a PC: "debug_log 1" turns the debug log on (off by default). Builds without
+ * DEBUG_LOG have no log and leave the file alone. */
 #define CONFIG_PATH "sdmc:/3ds/PixelRacing3D/config.txt"
 static bool s_debug;
 bool sys_debug(void) { return s_debug; }
@@ -176,11 +178,11 @@ static void apt_hook(APT_HookType type, void *param) {
  * rather than jumping ahead. */
 #define VSYNC_SYSTICKS 4481136
 #define MAX_TICKS 4
-static int s_ticks_run;
+static int s_ticks_run;  /* ticks since the last perf line */
 static float s_game_ms; /* CPU time of this frame's game ticks */
 static int ticks_due(void) {
     static u64 s_prev;
-    static s64 s_owed;
+    static s64 s_owed;   /* real time not yet turned into ticks (negative = ahead) */
     u64 now = svcGetSystemTick();
     if (!s_prev) s_prev = now - VSYNC_SYSTICKS * (60 / sys_render_hz());
     s_owed += (s64)(now - s_prev);
@@ -189,6 +191,7 @@ static int ticks_due(void) {
     if (n < 1) n = 1;
     if (n > MAX_TICKS) n = MAX_TICKS;
     s_owed -= (s64)n * VSYNC_SYSTICKS;
+    /* Carry at most one tick over, so a long stall is not caught up on afterwards. */
     if (s_owed > VSYNC_SYSTICKS) s_owed = VSYNC_SYSTICKS;
     if (s_owed < -VSYNC_SYSTICKS) s_owed = -VSYNC_SYSTICKS;
     s_ticks_run += n;
@@ -285,6 +288,7 @@ int main(int argc, char **argv) {
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     s_n3ds = n3ds;
+    /* New 3DS: 804 MHz and the L2 cache */
     if (n3ds) osSetSpeedupEnable(true);
     s_t0 = svcGetSystemTick();
     LightLock_Init(&s_log_lock);
@@ -301,6 +305,7 @@ int main(int argc, char **argv) {
     sys_log("heap: %lu KB to share, linear %lu KB (%lu tries), malloc %lu KB",
             (unsigned long)(g_heap_info.avail >> 10), (unsigned long)(g_heap_info.linear >> 10),
             (unsigned long)g_heap_info.linear_tries, (unsigned long)(g_heap_info.heap >> 10));
+    /* after gfxGL_Init: hooks run newest first, and ours has to run before citro3d's */
     aptHook(&s_apt_cookie, apt_hook, NULL);
 #ifdef DEBUG_LOG
     s32 prio = 0x30;

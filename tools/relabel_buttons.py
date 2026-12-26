@@ -13,6 +13,7 @@ import os
 import sys
 
 CELL = 32
+# which 32x32 icon of buttons.png each button is
 A_CELL, B_CELL, ONE_CELL, TWO_CELL = 1, 2, 7, 8
 # glyph box inside a cell (x0, x1, y0, y1), from the icon art; the button face spans x 6..25
 GLYPH = (11, 22, 9, 24)
@@ -34,6 +35,7 @@ def relabel(w, h, rgba):
     def lum(v):
         return 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2]
 
+    # x1 / y1 are exclusive: columns x0 - 1 and x1 are plain button face
     x0, x1, y0, y1 = GLYPH
     # B letter coverage from cell 2: how much darker than the button face of its row
     cover = {}

@@ -5,16 +5,20 @@
 #include "net_uds.h"
 #include "sys.h"
 
-#define NPLAYERS G_S32(0x3e9b0)
-#define CAR(i) ((uint8_t *)G(0x48ae0) + (i) * 0x678)
+#define NPLAYERS G_S32(0x3e9b0)   /* human players in the race */
+#define CAR(i) ((uint8_t *)G(0x48ae0) + (i) * 0x678)   /* car i of the race */
 
 static int s_players, s_local; /* the session (0 players = none) */
+
+/* Input blocks of players 1-3, laid out like the game's own (see net_game.h). The analog values
+ * and buttons are the 0x24 bytes from +0x8c. */
 static uint8_t s_pads[NR_MAX_PLAYERS - 1][0xb0];
 
 uint8_t *ng_pad(int p) {
     if (p <= 0 || p >= NR_MAX_PLAYERS) return G(0x5c160);
     return s_pads[p - 1];
 }
+/* debug test race (check_loopback); NPLAYERS was raised for a session race */
 static bool s_loopback, s_raised;
 static uint16_t s_nodes[NR_MAX_PLAYERS]; /* each player's console (UDS node) */
 static uint32_t s_seed;                   /* the session's random seed, stepped per race */
@@ -36,6 +40,7 @@ void ng_end_session(void) {
 
 uint16_t ng_node(int p) { return (p >= 0 && p < NR_MAX_PLAYERS) ? s_nodes[p] : 0; }
 
+/* Next seed (a plain LCG). Every console steps it at the same moments, so they stay equal. */
 uint32_t ng_seed_next(void) {
     s_seed = s_seed * 1664525u + 1013904223u;
     return s_seed;
@@ -69,12 +74,15 @@ int ng_local(void) { return s_local; }
 
 static bool s_raised_alone; /* the others left mid-race: the race goes on with no lockstep */
 
-/* A race of the session: the race state, not a replay or the attract mode. */
+/* A race of the session: the race state (5), not a replay (0x3f984 == 1) or the attract mode
+ * (0x3f98c). */
 static bool net_race(void) {
     return ng_session() && G_S32(0x3f848) == 5 && G_S32(0x3f984) != 1 && !G_U8(0x3f98c) &&
            NPLAYERS == s_players;
 }
 
+/* Called on every change of the game's state (0x3f848): 4 menus, 6 race loading, 5 race. The
+ * player count goes up in 6, before the cars are created. */
 void ng_state(int state) {
     if (state != 5 && nr_active()) nr_stop();
     if (state == 5 && ng_session()) {
@@ -96,6 +104,8 @@ void ng_state(int state) {
     }
 }
 
+/* Input of one race tick. True when the tick can run (every player's control block is filled),
+ * false when it has to wait: paused, or an input of another console is missing. */
 bool ng_race_input(void) {
     if (!net_race()) {
         if (nr_active()) nr_stop();
@@ -119,11 +129,12 @@ bool ng_race_input(void) {
      * console through the input, as in the split-screen original, where any player resumes or
      * quits. Before the countdown ends the button would open the help pages on this console
      * alone instead: ignore it then. */
-    uint8_t *btn = G(0x40388);
+    uint8_t *btn = G(0x40388); /* +0x174 / +0x175: held / pressed of button 11 (pause) */
     if (G_U8(0x3fab4) == 0) {
         btn[0x174] = 0;
         btn[0x175] = 0;
     }
+    /* Send this console's input, then see whether everybody's has arrived. */
     NrInput mine;
     mine.keys = (uint16_t)fn_0000a184(s_local);
     mine.bits = (uint16_t)fn_0002bf68(s_local);
@@ -155,6 +166,8 @@ bool ng_race_input(void) {
     return true;
 }
 
+/* FNV-1a hash of every car's position (+0x2bc) and speed (+0x264) and the race's frame
+ * counter. Consoles compare it to notice that their races have drifted apart. */
 static uint32_t race_hash(void) {
     uint32_t h = 2166136261u;
     int n = G_S32(0x3e9c8);
@@ -170,6 +183,7 @@ static uint32_t race_hash(void) {
     return h;
 }
 
+/* After a race tick has run. */
 void ng_race_stepped(void) {
     if (!nr_active()) return;
 #ifdef DEBUG_LOG
@@ -191,7 +205,9 @@ int ng_view_car(void) {
 }
 
 /* Drawing a multi-card race: the overlay (fn_00020f70) draws as in a one-player race, this
- * console's view alone, full screen with the one-player HUD. */
+ * console's view alone, full screen with the one-player HUD. ng_draw_begin sets the view
+ * rectangle (x, y, w, h fractions at 0x5c160 + view * 4 + 0x28/0x38/0x48/0x58) and the player
+ * count for that, and ng_draw_end puts both back. */
 static int s_draw = -1, s_draw_np;
 static float s_draw_rect[4];
 

@@ -12,6 +12,7 @@ import zlib
 SIG = b"\x89PNG\r\n\x1a\n"
 
 
+# PNG's Paeth predictor: whichever of left, up, up-left is nearest to left + up - up-left.
 def _paeth(a, b, c):
     p = a + b - c
     pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
@@ -20,6 +21,7 @@ def _paeth(a, b, c):
     return b if pb <= pc else c
 
 
+# Undo the per-row filters (1 left, 2 up, 3 average, 4 Paeth); bpp is bytes per pixel.
 def _unfilter(raw, w, h, bpp):
     stride = w * bpp
     out = bytearray(stride * h)
@@ -79,6 +81,7 @@ def read_png(data):
         elif t == b"IEND":
             break
     raw = zlib.decompress(bytes(idat), -15 if cgbi else 15)
+    # colour types: 0 grey, 2 RGB, 3 palette, 4 grey + alpha, 6 RGBA
     bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ct]
     px = _unfilter(raw, w, h, bpp)
     rgba = bytearray(w * h * 4)
@@ -110,6 +113,7 @@ def read_png(data):
     return w, h, rgba, cgbi
 
 
+# Write 8-bit RGBA, unfiltered.
 def write_png(path, w, h, rgba):
     def chunk(t, b):
         return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b) & 0xFFFFFFFF)

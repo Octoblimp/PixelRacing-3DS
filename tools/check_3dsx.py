@@ -22,14 +22,16 @@ import struct
 import subprocess
 import sys
 
-BASE = 0x00100000
+BASE = 0x00100000        # where the app's code segment is linked
 ADDR2LINE = r"C:\devkitPro\devkitARM\bin\arm-none-eabi-addr2line.exe"
 
 
+# Segments are loaded on 4 KB page boundaries.
 def page(x):
     return (x + 0xfff) & ~0xfff
 
 
+# The bad words as (address, word, relocation table), or a one-string list if it is no 3DSX.
 def check(path):
     d = open(path, "rb").read()
     magic, hsize, rhsize, _ver, _flags, code, rodata, data, bss = \
@@ -38,6 +40,8 @@ def check(path):
         return ["not a 3DSX file"]
     ntab = rhsize // 4
     pos = hsize
+    # Per segment (code, rodata, data): how many entries each relocation table has. Table 0 is
+    # absolute, 1 relative; the loader skips any others.
     counts = []
     for _ in range(3):
         counts.append(struct.unpack_from("<%dI" % ntab, d, pos))
@@ -45,6 +49,7 @@ def check(path):
 
     sizes = [page(code), page(rodata), page(data)]
     starts = [0, sizes[0], sizes[0] + sizes[1]]
+    # the segments as they sit in memory; the header's data size includes the bss
     img = bytearray(sum(sizes))
     for seg, n in enumerate((code, rodata, data - bss)):
         img[starts[seg]:starts[seg] + n] = d[pos:pos + n]
@@ -60,6 +65,7 @@ def check(path):
                 continue
             p = starts[seg]
             for _ in range(n):
+                # an entry: words to skip, then words to patch
                 skip, patch = struct.unpack_from("<HH", d, pos)
                 pos += 4
                 if p >= end:

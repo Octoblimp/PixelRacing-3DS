@@ -32,15 +32,17 @@ extern char *fake_heap_start, *fake_heap_end;
 HeapInfo g_heap_info;
 
 #define MB (1024u * 1024u)
-#define HEAP_WANT (40u * MB)
+#define HEAP_WANT (40u * MB)     /* malloc heap: most and least to ask for */
 #define HEAP_MIN_WANT (12u * MB)
-#define HEAP_MIN (4u * MB)
+#define HEAP_MIN (4u * MB)       /* the retries stop at these two */
 #define FCRAM_BANK (128u * MB)
 #define LINEAR_MIN (4u * MB)
-#define STEP (4u * MB)
+#define STEP (4u * MB)           /* how much less to ask for on each retry */
 #define ALIGN4K(x) ((u32)(x) & ~0xFFFu)
 
+/* Called by libctru's startup code before main(); nothing is set up yet, so no logging here. */
 void __system_allocateHeaps(void) {
+    /* What the process may still commit; 60 MB (about an Old 3DS's) if the kernel won't say. */
     s64 max = 0, used = 0;
     ResourceLimitType kind = RESLIMIT_COMMIT;
     Handle rl = 0;
@@ -87,6 +89,7 @@ void __system_allocateHeaps(void) {
     }
     g_heap_info.heap = __ctru_heap_size;
 
+    /* the rest as in libctru's own version */
     mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
     fake_heap_start = (char *)__ctru_heap;
     fake_heap_end = fake_heap_start + __ctru_heap_size;

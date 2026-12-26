@@ -88,6 +88,8 @@ def paths(code, ops, main, faults):
     return done
 
 
+# A .shbin is a DVLB: offsets of its DVLEs (one per entry point), then the DVLP they share, with
+# the code and the operand descriptors (whose low bits are the write masks).
 def check_file(path):
     d = open(path, "rb").read()
     if d[:4] != b"DVLB":
@@ -100,6 +102,7 @@ def check_file(path):
     ops = struct.unpack_from("<%dQ" % w[5], d, dvlp + w[4])
     faults = []
     for k, o in enumerate(offs):
+        # DVLE: word 2 is main, words 10 / 11 the offset and count of the output table
         e = struct.unpack_from("<16I", d, o)
         enabled = sorted({struct.unpack_from("<HH", d, o + e[10] + 8 * j)[1]
                           for j in range(e[11])})

@@ -7,39 +7,41 @@
 #define BIND_SLOTS 12
 #define ANALOG_SLOTS 2
 
+/* 3DS keys that hold a virtual touch on a button of the game. was: held on the last tick too. */
 typedef struct {
     uint32_t keys;
     float x, y;
     bool was;
 } Bind;
 
+/* Virtual touch that moves with a value. The game glue does not use these at the moment. */
 typedef struct {
     bool active, was;
     float x, y, px, py;
 } Analog;
 
-static uint32_t s_held, s_down;
-static float s_cx, s_cy;
+static uint32_t s_held, s_down;   /* keys held; keys pressed this tick */
+static float s_cx, s_cy;   /* Circle Pad, -1..1 */
 static bool s_touch_was;
-static float s_tx, s_ty, s_tpx, s_tpy;
+static float s_tx, s_ty, s_tpx, s_tpy;   /* touch screen now and a tick ago, 0..1 */
 static Bind s_bind[BIND_SLOTS];
 static Analog s_analog[ANALOG_SLOTS];
-static float s_g[3] = {0.0f, -1.0f, 0.0f};
+static float s_g[3] = {0.0f, -1.0f, 0.0f}; /* filtered gravity; starts held upright */
 static bool s_accel_on;
 
-/* 3DS accelerometer: about 512 units per g. Raw axes -> body frame (x right, y up along the
- * screen, z out of the screen). Raw x grows when the right side goes down, raw y is -512 held
- * upright facing the player... these signs are checked in Azahar/hardware (TASKS #29). */
+/* 3DS accelerometer: about 512 units per g. The signs turn its raw axes into the body frame of
+ * input.h (x right, y up along the screen, z out of the screen; held upright raw y is -512).
+ * Checked in Azahar and on hardware (TASKS #29). */
 #define ACCEL_UNITS_PER_G 512.0f
 #define ACCEL_SX (-1.0f)
 #define ACCEL_SY (1.0f)
 #define ACCEL_SZ (-1.0f)
 
+void input_init(void) {} /* libctru has started hid; input_motion turns the sensor on */
+
 /* The motion sensor is on only while the player steers by tilt (controls.c calls
  * input_motion every tick). With the Circle Pad chosen it is switched off and the gravity
  * reads level, so no movement of the console reaches the game. The gyroscope is never used. */
-void input_init(void) {}
-
 void input_motion(bool on) {
     if (on == s_accel_on) return;
     if (on) {
@@ -61,7 +63,7 @@ void input_update(void) {
 
     circlePosition cp;
     hidCircleRead(&cp);
-    s_cx = cp.dx / 156.0f;
+    s_cx = cp.dx / 156.0f;   /* 156 = the pad's full travel */
     s_cy = cp.dy / 156.0f;
     if (s_cx > 1) s_cx = 1;
     if (s_cx < -1) s_cx = -1;
@@ -84,6 +86,7 @@ void input_update(void) {
         hidAccelRead(&a);
         float g[3] = {ACCEL_SX * a.x / ACCEL_UNITS_PER_G, ACCEL_SY * a.y / ACCEL_UNITS_PER_G,
                       ACCEL_SZ * a.z / ACCEL_UNITS_PER_G};
+        /* low-pass: the raw sensor jitters */
         for (int i = 0; i < 3; i++) s_g[i] += (g[i] - s_g[i]) * 0.3f;
     }
 }

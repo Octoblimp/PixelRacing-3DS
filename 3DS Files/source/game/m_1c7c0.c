@@ -1,24 +1,44 @@
 /* Module 0x0001c7c0..0x00020f70: visibility tests, terrain-grid colour / slope lookups,
- * screen projection, car wheel / suspension / driver drawing, the car renderer and the race
- * touch-control layout. Functional translation of the iOS armv7 build (docs/TRANSLATION.md).
+ * screen projection, the pit crew, wheel updates, the car renderer and the race touch-control
+ * layout. Functional translation of the iOS armv7 build (docs/TRANSLATION.md).
  *
  * Calling convention note: several of these functions are internal and take some float
  * arguments in VFP registers (s0/s1) while others travel in core registers / on the stack.
  * In C they are all plain float parameters; the order chosen here is documented per function.
  *
  * Shared data used here:
- *   0x48ae0 + car * 0x678       car state (see fn_0001ed34); wheel i at + 0x3a4 + i * 0x5c
- *   G_PTR(0x3f0ac) = 0x44590    per-car wheel animation block, 0x34 bytes per car
- *   G_PTR(0x3f09c) = 0x44000    terrain height grid (u8, 20 columns per row)
- *   G_PTR(0x3f0b8) = 0x44800    terrain type grid (u8, same layout)
- *   G_PTR(0x3f098) = 0x43800    terrain colour grid A (u32 ABGR, 20 per row)
- *   G_PTR(0x3f0cc) = 0x46800    terrain colour grid B
+ *   0x48ae0 + car * 0x678       car state (fields listed at fn_0001ed34)
+ *     + 0x398 + i * 0x5c        its wheel i (0, 1 front, 2, 3 rear): position +0, rotation
+ *                               +0xc (spin, yaw, roll), rest offset +0x18, suspension height
+ *                               +0x3c, terrain height under it +0x54
+ *   G_PTR(0x3f0ac) = 0x44590    the 4 pit slots, 0x34 bytes each: +0 animation of the
+ *                               refuelling man, +4..+0x10 of the 4 wheel changers (all 0..360),
+ *                               +0x14 car that claimed the slot, +0x18 car being serviced
+ *                               (-1 none), +0x24..+0x30 "wheel gun sound played" flags
+ *   G_PTR(0x3f09c) = 0x44000    terrain height grid (u8, 20 columns per row, unit 100)
+ *   G_PTR(0x3f0b8) = 0x44800    terrain type grid (u8, same layout; 7 / 8 = bridge crossings)
+ *   G_PTR(0x3f098) = 0x43800    ground colour grid (u32 ABGR, 20 per row)
+ *   G_PTR(0x3f0cc) = 0x46800    colour grid of the trees / objects (same layout)
  *   G_S32(0x3f8a4) / (0x3f8a0)  grid max x / max y index (clamp bounds)
+ *   0x47544 + n * 0x18          roster entry n: +0 car model (1..11, 0xb = open-wheel car)
+ *   0x5c160 + vp * 0x80         camera of viewport vp: +0x3c4 eye, +0x408 mode (0xc = in-car),
+ *                               +0x410 followed car
  *   G_PTR(0x3f0ec) = 0x46fa0    per-viewport view matrices (Mtx34, 0x30 each)
  *   G_S32(0x470d4)              current viewport index (slot 0x3f0fc)
- *   0x42760/64/68               Euler rotation order chars used by fn_00004620 */
+ *   0x470f4..fc, 0x47100/04     current camera eye, pitch and yaw (degrees)
+ *   0x3f9dc                     current game mode; ids: 0x3ebe0 capture the flag, 0x3ebe4 hot
+ *                               pursuit (police), 0x3ebec time trial
+ *   0x3ea00, 0x3e9f4, 0x3ea0c, 0x3ea18   darkness, fog, rain and snow levels (0..10)
+ *   0x3fab8                     menu scene: no race world, flat ground
+ *   0x3fac4                     final results on the podium: ground height is forced to 0
+ *   0x42760/64/68               Euler rotation order chars used by fn_00004620
+ *
+ * Model node (fn_00038818): +0x270 position, +0x27c rotation (degrees), +0x288..+0x2a8 3x3
+ * matrix (0x288 / 0x298 / 0x2a8 scale, the others shear, used here to bend the pit men),
+ * +0x2ac height of the origin above the model's base, +0x2b0 / +0x2bc box min / max. */
 #include "ios.h"
 
+/* Pointer as the int the 32-bit helpers take. */
 #define M1C_P2I(p) ((int)(intptr_t)(p))
 
 /* Clamp a grid coordinate to [0, max]. */
@@ -53,7 +73,8 @@ static inline void *m1c_view(void)
     return (uint8_t *)G_PTR(0x3f0ec) + G_S32(0x470d4) * 0x30;
 }
 
-/* Model colour from the packed global 0x3eb7c (r | g << 8 | b << 16 | a << 24). */
+/* Default (white) model colour from the packed global 0x3eb7c (r | g << 8 | b << 16 | a <<
+ * 24). */
 static void m1c_model_color(void)
 {
     uint32_t c = G_U32(0x3eb7c);
@@ -62,9 +83,9 @@ static void m1c_model_color(void)
 
 /* 0x0001c7c0 -- is model `model` (its local bounding box, offset by x/y/z) on screen? Rejects
  * when the view-space depth of the origin is outside [znear, zfar], then projects the 8 box
- * corners and tests the screen-space bounding rectangle (guess: Model_IsVisible).
- * znear / zfar arrive in s0 / s1. The screen rect lives in globals 0x477f0..0x477fc; note
- * the original never resets the min-y slot (0x477fc) before the loop. */
+ * corners and tests the screen-space bounding rectangle. znear / zfar arrive in s0 / s1. The
+ * screen rect lives in globals 0x477f0..0x477fc; the original never resets the min-y slot
+ * (0x477fc) before the loop, so it keeps the smallest y seen so far. */
 int fn_0001c7c0(int model, float x, float y, float z, float znear, float zfar)
 {
     float pos[3], v[3], c[3], scr[3];
@@ -76,6 +97,7 @@ int fn_0001c7c0(int model, float x, float y, float z, float znear, float zfar)
     pos[1] = y;
     pos[2] = z;
     fn_00037fe8(m1c_view(), pos, v);
+    /* the camera looks down -z: make the depth positive */
     v[2] = -v[2];
     if (v[2] > zfar)
         return 0;
@@ -114,6 +136,7 @@ int fn_0001c7c0(int model, float x, float y, float z, float znear, float zfar)
 
     W = G_S32(0x40368);
     H = G_S32(0x40374);
+    /* visible when any corner of the rectangle is on the screen */
     if (*minx >= 1) {
         if (*minx < W && *miny >= 1 && *miny < H)
             return 1;
@@ -129,13 +152,14 @@ int fn_0001c7c0(int model, float x, float y, float z, float znear, float zfar)
     /* box encloses the whole screen */
     if (*minx < 0 && *maxx > W && *miny < 0 && *maxy > H)
         return 1;
+    /* the rectangle overlaps the screen without a corner in it */
     if (*minx < W && *maxx >= 1 && *miny < H)
         return *maxy > 0;
     return 0;
 }
 
-/* Brightens a packed colour towards white by (G_F32(0x3ea18) - 1) / 10 when that factor is
- * above 1 (shared by the two terrain colour lookups below). */
+/* Snow: whitens a packed colour by (G_F32(0x3ea18) - 1) / 10 once the snow level is above 1
+ * (shared by the two terrain colour lookups below). */
 static uint32_t m1c_brighten(uint32_t c)
 {
     float k = G_F32(0x3ea18);
@@ -155,9 +179,8 @@ static uint32_t m1c_brighten(uint32_t c)
            0xff000000u;
 }
 
-/* 0x0001cae8 -- terrain colour of grid cell (x, y) from grid A, brightened by the global
- * light factor; a constant colour (0x44190) when the flag 0x3fab8 is set
- * (guess: Terrain_GetColorA). */
+/* 0x0001cae8 -- ground colour of grid cell (x, y), whitened by snow; a constant colour
+ * (0x44190) in the menu scene. */
 void fn_0001cae8(uint32_t *out, int x, int y)
 {
     if (G_U8(0x3fab8) != 0) {
@@ -167,9 +190,10 @@ void fn_0001cae8(uint32_t *out, int x, int y)
     *out = m1c_brighten(((uint32_t *)G_PTR(0x3f098))[m1c_cx(x) * 20 + m1c_cy(y)]);
 }
 
-/* 0x0001cc18 -- is world point (x, y, z) far outside the camera heading `ang` (degrees, in s0)?
- * Returns 1 when the point is beyond 500 units in front, or when the heading difference
- * (with a +-35 degree bias by screen side) exceeds 50 degrees (guess: Cam_IsOffAngle). */
+/* 0x0001cc18 -- should a wall piece at world point (x, y, z) facing `ang` (degrees, in s0) be
+ * drawn? Always 1 when it is nearer than 500 units (or behind the camera, which looks down -z);
+ * further away only when the camera yaw differs from ang by more than 50 degrees. ang is biased by
+ * 35 degrees towards the side of the screen the point is on. */
 int fn_0001cc18(float x, float y, float z, float ang)
 {
     float pos[3], v[3], bias, cam;
@@ -186,6 +210,7 @@ int fn_0001cc18(float x, float y, float z, float ang)
         return 1;
     ang = bias + ang;
     cam = G_F32(0x47104);
+    /* bring the yaw within 180 degrees of ang */
     if (cam > ang + 180.0f)
         cam = cam + -360.0f;
     else if (cam < ang + -180.0f)
@@ -193,14 +218,14 @@ int fn_0001cc18(float x, float y, float z, float ang)
     return fabsf(cam - ang) > 50.0f;
 }
 
-/* 0x0001cd24 -- terrain colour of grid cell (x, y) from grid B, brightened like fn_0001cae8
- * (guess: Terrain_GetColorB). */
+/* 0x0001cd24 -- tree / object colour of grid cell (x, y), whitened by snow like fn_0001cae8. */
 void fn_0001cd24(uint32_t *out, int x, int y)
 {
     *out = m1c_brighten(((uint32_t *)G_PTR(0x3f0cc))[m1c_cx(x) * 20 + m1c_cy(y)]);
 }
 
-/* A neighbour cell counts as a slope when it is higher than h and its type is not 7 or 8. */
+/* A neighbour cell counts as a slope when it is higher than h and is not a bridge crossing
+ * (types 7 and 8, whose height is that of the upper road). */
 static int m1c_is_slope(int x, int y, float h)
 {
     if (!((float)m1c_height(x, y) > h))
@@ -212,10 +237,10 @@ static int m1c_is_slope(int x, int y, float h)
     return 1;
 }
 
-/* 0x0001ce34 -- slope of the terrain next to cell (gx, gy) at height h. axis 1 looks at the
- * y neighbours (writes *outY), axis 2 at the x neighbours (writes *outX); the ramp height
- * difference * 100 goes to *rise, the tilt (rise / +-812) to the axis output
- * (guess: Terrain_GetSlope). */
+/* 0x0001ce34 -- slope of the terrain next to cell (gx, gy) at height h. axis 1 looks at the y
+ * neighbours (writes *outY), axis 2 at the x neighbours (writes *outX). The height difference in
+ * world units goes to *rise, the gradient (rise / +-812, the cell size) to the axis output, which
+ * is left alone when there is no slope. */
 void fn_0001ce34(int axis, int gx, int gy, int h, float *rise, float *outX, float *outY)
 {
     float hf, v = 0.0f;
@@ -247,11 +272,11 @@ void fn_0001ce34(int axis, int gx, int gy, int h, float *rise, float *outX, floa
 
 #define M1C_D2R 0.0174533f /* 0x3c8efa39 */
 
-/* 0x0001d388 -- draws a car's four wheels (fn_0001db80) and the animated body part (model
- * 0x89) for car `car` at (x, y, z) with Euler rotation (rx, ry, rz) in degrees. The per-car
- * block G_PTR(0x3f0ac) + car * 0x34 holds the animation angle (+0), the four wheel angles
- * (+4..+0x10) and four sound-state words (+0x24..+0x30). side: 1 = upside-down (mirror the
- * ground offset) (guess: Car_DrawWheelsAndBody). */
+/* 0x0001d388 -- draws the pit crew of pit slot `car` (0..3) around a car standing at (x, y, z)
+ * with Euler rotation (rx, ry, rz) in degrees: two wheel changers (fn_0001db80) on each side and
+ * the man who refuels it (model 0x89). Their poses come from the animation angles in the slot's
+ * block, advanced by fn_000348d8. side: 1 = upside-down copy for a reflection. Also used on the
+ * results podium. */
 void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float rz, int side)
 {
     float pos[3], rot[3], off[3], t[3], wp[3], body[3], e[3], t2[3];
@@ -273,7 +298,7 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
     fn_00004620(M1C_P2I(mtxA), M1C_P2I(rot));
     fn_00004620(M1C_P2I(mtxB), M1C_P2I(rot));
 
-    /* front wheels */
+    /* two wheel changers on one side (x -70) */
     off[0] = -70.0f;
     off[1] = 0.0f;
     off[2] = 30.0f;
@@ -289,7 +314,8 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
     fn_0001db80(car, wp[0], wp[1], wp[2], rot[0], rot[1], rot[2], mtxA, 0, side,
                 (int *)(w + 0x28), AT_F32(w, 8));
 
-    /* body part (model 0x89), turned around */
+    /* the refuelling man, turned towards the car. a: his animation angle; the shear at 0x29c
+     * leans him forward; e: his offset from his place */
     rot[1] = rot[1] + 180.0f;
     fn_00004620(M1C_P2I(mtxA), M1C_P2I(rot));
     off[0] = 45.0f;
@@ -316,6 +342,7 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
     e[0] = 0.0f;
     e[1] = 0.0f;
     e[2] = 0.0f;
+    /* 0..90: hops over to the car */
     if (a >= 0.0f && a < 90.0f) {
         float s;
         i = (int)(a * 5.0f) % 180;
@@ -325,6 +352,7 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
         AT_F32(m, 0x280) = R + 100.0f + a * -0.5f;
         e[1] = s * 8.0f;
     }
+    /* 90..135: leans in */
     if (a >= 90.0f && a < 135.0f) {
         float s = sinf((a + -90.0f + (a + -90.0f)) * M1C_D2R);
         float p = s * 0.3f;
@@ -334,6 +362,7 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
         e[1] = 0.0f;
         e[2] = AT_F32(m, 0x29c) * 15.0f;
     }
+    /* 135..270: holds the nozzle (the car is refuelled in this range) */
     if (a >= 135.0f && a < 270.0f) {
         AT_F32(m, 0x280) = R + 100.0f + -45.0f;
         AT_F32(m, 0x29c) = 0.3f;
@@ -341,6 +370,7 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
         e[1] = 0.0f;
         e[2] = AT_F32(m, 0x29c) * 15.0f;
     }
+    /* 270..315: straightens up */
     if (a >= 270.0f && a < 315.0f) {
         float c = cosf((a + -270.0f + (a + -270.0f)) * M1C_D2R);
         float p = c * 0.3f;
@@ -350,6 +380,7 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
         e[1] = 0.0f;
         e[2] = AT_F32(m, 0x29c) * 15.0f;
     }
+    /* 315..360: hops back */
     if (a >= 315.0f && a < 360.0f) {
         float dd = a + -315.0f, s;
         i = ((int)dd * 6) % 180;
@@ -359,6 +390,7 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
         AT_F32(m, 0x280) = R + 100.0f - (360.0f - a);
         e[1] = s * 8.0f;
     }
+    /* done: stands at his place */
     if (a >= 360.0f) {
         AT_F32(m, 0x280) = R + 100.0f;
         e[0] = 0.0f;
@@ -371,6 +403,7 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
     AT_F32(m, 0x278) = body[2];
     fn_00037fe8(mtxA, e, t2);
     fn_00037dec(body, t2, (float *)(m + 0x270));
+    /* stand him on the ground (hanging below it in the reflection) */
     if (G_S32(0x3fac4) != 0)
         h = 0.0f;
     else
@@ -384,7 +417,7 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
     m1c_model_color();
     fn_00038a98(0x89, -1, -1, 0, 0, 2);
 
-    /* rear wheels */
+    /* two wheel changers on the other side (x 70) */
     off[0] = 70.0f;
     off[1] = 0.0f;
     off[2] = 30.0f;
@@ -405,10 +438,9 @@ void fn_0001d388(int car, float x, float y, float z, float rx, float ry, float r
     G_U8(0x42768) = 'X';
 }
 
-/* 0x0001da58 -- projects world point pos through the current modelview (0x4279c) and
- * projection (0x42878) into viewport `vp` (fractions at 0x5c188/98/a8/b8 of the GL surface
- * size 0x42938) and returns virtual-screen coordinates in out[0..1], window depth in out[2]
- * (guess: Cam_ProjectToScreen). */
+/* 0x0001da58 -- projects world point pos through the current modelview (0x4279c) and projection
+ * (0x42878) into viewport `vp` (fractions at 0x5c188/98/a8/b8 of the GL surface size 0x42938) and
+ * returns virtual-screen coordinates in out[0..1], window depth in out[2]. */
 void fn_0001da58(int vp, float *pos, float *out)
 {
     uint16_t *dims = G(0x42938);
@@ -430,8 +462,8 @@ void fn_0001da58(int vp, float *pos, float *out)
     out[2] = win[2];
 }
 
-/* Places the driver/suspension model `drv` at pos + mtx * (ox, oy, oz) and returns the
- * truncated ground height there (fn_0000d800). */
+/* Places the loose wheel model `drv` at pos + mtx * (ox, oy, oz) and returns the truncated
+ * ground height there (fn_0000d800). */
 static int m1c_place(uint8_t *drv, void *mtx, float *pos, float ox, float oy, float oz,
                      int *flags)
 {
@@ -446,8 +478,9 @@ static int m1c_place(uint8_t *drv, void *mtx, float *pos, float ox, float oy, fl
                             flags);
 }
 
-/* Common tail of the two driver poses in fn_0001db80: height, then draw model 0x73 twice
- * (second copy mirrored) with the texture of the car slot idx. */
+/* Common tail of the two wheels in fn_0001db80: height (dy above the ground), then draw model
+ * 0x73 with the wheel texture of car idx. The model has only one face, so a second copy turned by
+ * 180 degrees closes the other side. Nothing is drawn while the man is idle (a = 0). */
 static void m1c_draw_driver(uint8_t *drv, int ground, int dy, int side, int nocolor, float a,
                             int idx)
 {
@@ -473,11 +506,12 @@ static void m1c_draw_driver(uint8_t *drv, int ground, int dy, int side, int noco
     }
 }
 
-/* 0x0001db80 -- draws one wheel (model 0x88) at (x, y, z) with car rotation (rx, ry, rz) and
- * the car rotation matrix mtx, animated by the wheel angle `a` (passed in s0; 0..365, the
- * wheel swings over while the car tumbles). Plays the bump sound (id G_S32(0x3ebd0)) once per
- * swing through *state, then poses / draws the driver model 0x73 when the car state allows
- * (guess: Car_DrawWheel). nocolor: skip the colour resets. side: 1 = mirrored ground offset. */
+/* 0x0001db80 -- draws one wheel changer of pit slot `car` (model 0x88) at (x, y, z) with the
+ * car's rotation (rx, ry, rz) and rotation matrix mtx, and the two loose wheels he handles (model
+ * 0x73): the old one he takes off and the new one he fits. `a` (passed in s0) is his animation
+ * angle, 0..360. The wheel gun sound (id G_S32(0x3ebd0), pitstop.wav) plays once when each wheel
+ * is loosened / tightened; *state remembers that it did. nocolor: keep the caller's colour. side:
+ * 1 = reflection. */
 void fn_0001db80(int car, float x, float y, float z, float rx, float ry, float rz, void *mtx,
                  int nocolor, int side, int *state, float a)
 {
@@ -489,6 +523,7 @@ void fn_0001db80(int car, float x, float y, float z, float rx, float ry, float r
     pos[0] = x;
     pos[1] = y;
     pos[2] = z;
+    /* drv: loose wheel, wh: the man (0x29c / 0x2a4 bend him) */
     drv = fn_00038818(0x73);
     AT_F32(drv, 0x288) = 1.0f;
     AT_F32(drv, 0x298) = 1.0f;
@@ -510,25 +545,30 @@ void fn_0001db80(int car, float x, float y, float z, float rx, float ry, float r
     off[1] = 0.0f;
     off[2] = 0.0f;
 
+    /* 0..45: bends to the car and pulls the old wheel off */
     if (a >= 0.0f && a < 45.0f) {
         float p = sinf(a * 4.0f * M1C_D2R) * 0.5f;
         AT_F32(wh, 0x280) = ry + 90.0f;
         AT_F32(wh, 0x29c) = p;
         off[0] = p * 20.0f;
     }
+    /* 45..90 and 90..135: turns round with it and faces away from the car */
     inB = (a >= 45.0f) && (a < 90.0f);
     if (inB)
         AT_F32(wh, 0x280) = ry + 90.0f + (a + -45.0f) * -2.0f;
     if (a >= 90.0f && a < 135.0f)
         AT_F32(wh, 0x280) = ry + (a + -90.0f) * 4.0f;
+    /* 135..180: bends down for the new wheel */
     if (a >= 135.0f && a < 180.0f) {
         float s = sinf((a + -135.0f) * 4.0f * M1C_D2R);
         AT_F32(wh, 0x280) = ry + 180.0f;
         AT_F32(wh, 0x2a4) = s * -0.4f;
         AT_F32(wh, 0x29c) = s * 0.3f;
     }
+    /* 180..270: turns back to the car */
     if (a >= 180.0f && a < 270.0f)
         AT_F32(wh, 0x280) = ry + 180.0f - (a + -180.0f);
+    /* 270..365: bends and fits it */
     if (a >= 270.0f && a < 365.0f) {
         float p = sinf((a + -270.0f + (a + -270.0f)) * M1C_D2R) * 0.5f;
         AT_F32(wh, 0x280) = ry + 90.0f;
@@ -552,10 +592,11 @@ void fn_0001db80(int car, float x, float y, float z, float rx, float ry, float r
     else
         hf = hf + AT_F32(wh, 0x2ac) + 1.0f;
     AT_F32(wh, 0x274) = AT_F32(wh, 0x274) + hf;
+    /* ready for the second sound */
     if (inB)
         *state = 0;
 
-    /* bump sound while the wheel swings through 22..45 or 320..340 */
+    /* wheel gun, while he works on the car */
     if ((a > 22.0f && a < 45.0f) || (a > 320.0f && a < 340.0f)) {
         if (*state == 0) {
             float l = 0.0f, r = 0.0f;
@@ -571,12 +612,15 @@ void fn_0001db80(int car, float x, float y, float z, float rx, float ry, float r
     dy = 0;
     fn_00038a98(0x88, -1, -1, 0, 0, 2);
 
+    /* idx: the car that claimed this slot, for its wheel texture */
     w = (uint8_t *)G_PTR(0x3f0ac) + car * 0x34;
     idx = AT_S32(w, 0x14);
     if (idx < 0)
         idx = 0;
     if (AT_S32(w, 0x18) == idx) {
-        /* first pose */
+        /* The old wheel, only while the car is being serviced: on the car (a < 22), in his
+         * hands (22..90), dropped (90..110), wobbling like a coin (110..180), then flat on the
+         * ground. */
         dy = 0;
         if (a >= 0.0f && a < 22.0f) {
             float xo = side != 0 ? -30.0f : 30.0f;
@@ -629,8 +673,10 @@ void fn_0001db80(int car, float x, float y, float z, float rx, float ry, float r
         m1c_draw_driver(drv, ground, dy, side, nocolor, a, idx);
     }
 
+    /* pit state 4: the car is leaving and draws its own wheels again */
     if (AT_S32(G(0x48ae0), idx * 0x678 + 0x70) != 4) {
-        /* second pose */
+        /* The new wheel: ready beside him (a < 160), picked up (160..180), in his hands
+         * (180..315), then on the car. */
         if (a >= 0.0f && a < 160.0f) {
             AT_F32(drv, 0x27c) = 0.0f;
             AT_F32(drv, 0x280) = ry + 90.0f;
@@ -674,9 +720,8 @@ void fn_0001db80(int car, float x, float y, float z, float rx, float ry, float r
         m1c_model_color();
 }
 
-/* 0x0001e804 -- stereo gains for a sound at world point (x, y, z) heard from viewport vp:
- * pan = clamp((view x + 50) / 100, 0, 1), both sides attenuated by distance / 100 + 0.8
- * (guess: Sound_PanForPoint). */
+/* 0x0001e804 -- stereo gains for a sound at world point (x, y, z) heard from viewport vp: pan =
+ * clamp((view x + 50) / 100, 0, 1), both sides divided by distance / 100 + 0.8. */
 void fn_0001e804(float x, float y, float z, int vp, float *left, float *right)
 {
     float pos[3], v[3], dist, pan, att;
@@ -696,8 +741,8 @@ void fn_0001e804(float x, float y, float z, int vp, float *left, float *right)
     *right = *right / att;
 }
 
-/* 0x0001e8c0 -- fog for depth offset v (s0): v < 0 disables GL_FOG, otherwise linear fog
- * from 600 - 50v to 2500 - 50v in colour G_U32(0x3eb98) (guess: Render_SetFog). */
+/* 0x0001e8c0 -- fog for fog level v (s0; 0..10, higher = nearer): v < 0 disables GL_FOG,
+ * otherwise linear fog from 600 - 50v to 2500 - 50v in colour G_U32(0x3eb98). */
 void fn_0001e8c0(float v)
 {
     if (v < 0.0f) {
@@ -709,8 +754,9 @@ void fn_0001e8c0(float v)
                 G_U32(0x3eb98));
 }
 
-/* 0x0001e94c -- draws a lone wheel (car 0's wheel 0 animation) at (x, y, z) with rotation
- * (rx, ry, rz) (guess: Car_DrawLooseWheel). */
+/* 0x0001e94c -- draws a lone wheel changer with his wheel (first one of pit slot 0) at (x, y,
+ * z) with rotation (rx, ry, rz): the prop of the pit stop row in the options menu. nocolor: keep
+ * the caller's colour (the row is dimmed when the option is off). */
 void fn_0001e94c(float x, float y, float z, float rx, float ry, float rz, int nocolor,
                  int side)
 {
@@ -742,8 +788,9 @@ void fn_0001e94c(float x, float y, float z, float rx, float ry, float rz, int no
 }
 
 /* 0x0001ea38 -- updates wheel `wheel` of car `car` (car rotation matrix mtx): suspension
- * position (travel clamped to -15..-20), ground clearance, spin angle and steering for the
- * four road wheels (0..3; 0 and 3 are turned 180 degrees) (guess: Car_UpdateWheel). */
+ * position (travel clamped to -15..-20), ground clearance, spin angle and steering. Wheels 0 and 3
+ * sit on the other side of the car, so they are turned 180 degrees and spin the other way. The
+ * rear wheels spin slower the harder the car brakes (+0x40), as if locked. */
 void fn_0001ea38(int car, int wheel, void *mtx)
 {
     uint8_t *C = (uint8_t *)G(0x48ae0) + car * 0x678;
@@ -753,6 +800,8 @@ void fn_0001ea38(int car, int wheel, void *mtx)
     v[0] = AT_F32(W, 0x3b0);
     v[1] = AT_F32(W, 0x3b4);
     v[2] = AT_F32(W, 0x3b8);
+    /* how far the wheel is from its suspension height, in car space (0x364: inverse
+     * rotation) */
     fn_00037fe8(mtx, v, t);
     u[0] = 0.0f;
     u[1] = AT_F32(W, 0x3d4) - (AT_F32(C, 0x2b4) + t[1]) + 17.0f;
@@ -771,10 +820,12 @@ void fn_0001ea38(int car, int wheel, void *mtx)
     v[1] = v[1] + s;
     fn_00037fe8(mtx, v, t);
     fn_00037dec((float *)(C + 0x2b0), t, (float *)(W + 0x398));
+    /* never sink into the terrain (12 = wheel radius) */
     if (AT_F32(W, 0x39c) < AT_F32(W, 0x3ec) + 12.0f)
         AT_F32(W, 0x39c) = AT_F32(W, 0x3ec) + 12.0f;
 
     spd = AT_F32(C, 0x40) * 100.0f;
+    /* the wheels stand still in the menus */
     if (G_U8(0x3fab8) != 0)
         AT_F32(C, 0x264) = 0.0f;
     if ((unsigned)wheel > 3) {
@@ -808,13 +859,14 @@ void fn_0001ea38(int car, int wheel, void *mtx)
             break;
         }
     }
+    /* keep the spin angle small */
     if (fabsf(s) > 360.0f)
         AT_F32(W, 0x3a4) = (float)((int)AT_F32(W, 0x3a4) % 360);
 }
 
-/* Wheel k of car state C (k = 0..3; block at C + 0x398 + k * 0x5c: position +0, rotation
- * +0xc, ground height +0x54, rest height +0x3c) copied into model m and drawn with model 0x73.
- * In the mirrored (reflection) pass the height is reflected about the ground plus yoff. */
+/* Wheel k of car state C (layout in the header comment) copied into model m and drawn with
+ * model 0x73 and texture `tex`. In the mirrored (reflection) pass its height is reflected about
+ * the terrain height, plus yoff. */
 static void m1c_draw_wheel(uint8_t *m, uint8_t *C, int k, int mirror, float yoff, int tex)
 {
     uint8_t *W = C + 0x398 + k * 0x5c;
@@ -846,7 +898,8 @@ static void m1c_sprite_pos(uint8_t *m, uint8_t *C, float *v, int mirror)
     AT_F32(m, 0x278) = p[2] + d[2] * 20.0f;
 }
 
-/* Attachment model on the roof / bumper (0x7c for some race kinds, otherwise `model`). */
+/* A head in the car (driver or co-driver): face model or helmet `model` at car-local offset v.
+ * It turns with the steering (0x250) and leans with the sideways speed (0x268). */
 static void m1c_draw_attach(uint8_t *C, uint8_t *main, float *v, int model)
 {
     float t[3], p[3];
@@ -864,18 +917,21 @@ static void m1c_draw_attach(uint8_t *C, uint8_t *main, float *v, int model)
     fn_00038a98(model, -1, -1, 0, 0, 2);
 }
 
-/* 0x0001ed34 -- draws car `car` (state block 0x48ae0 + car * 0x678) as seen from viewport vp
- * (guess: Car_Draw). kind indexes the race-kind table G_PTR(0x3f168) (0x18 bytes, +0 type;
- * type 0xb doubles the front wheels); wheels == 1 draws the wheels, extras == 1 the roof
- * attachments; lodA / lodB go to fn_00038a78/88 (clamped by distance); mirror != 0 is the
- * reflection pass (height mirrored about C+0x270); nofx skips shadow, sirens, lights and
- * smoke; fade (s0) scales every alpha.
- * Car state fields used: +0 base model id (body = +0, +1 glass, +2 glow, +3 shadow/under,
- * +4 windows, +5 low-detail, +6 wheel texture), +4 attachment model, +0x30, +0x58 smoke
- * amount, +0x5c brake lights, +0x6c damaged, +0x70/+0x78 camera owner, +0xe8 blink timer,
- * +0xec flash timer, +0xfc boost, +0x104 spoiler, +0x108 siren, +0x1e4 glow strength,
- * +0x248 yaw, +0x250/+0x268 attachment sway, +0x270 ground y, +0x274 car y, +0x2b0 position,
- * +0x2bc centre, +0x2c8 rotation, +0x334 Mtx34, +0x394 RGBA bytes, +0x398 wheels. */
+/* 0x0001ed34 -- draws car `car` (state block 0x48ae0 + car * 0x678) as seen from viewport vp.
+ * kind: its roster entry (0x47544); wheels == 1 draws the wheels, extras == 1 the heads of the
+ * driver and co-driver; lodA / lodB go to fn_00038a78/88 (lowered with distance), lodA for the
+ * body and lodB for the rest; mirror != 0 is the reflection pass (wet road; height mirrored
+ * about C+0x270); nofx skips shadow, front lights, siren, flames and wind streaks; fade (s0)
+ * scales every alpha.
+ * Car state fields used: +0 base model slot (+0 body, +1 accessories, +2 rear lights, +3 front
+ * lights, +4 windows, +5 low-detail body, +6 wheel texture), +4 driver face model, +0x30
+ * controller (-1 = AI), +0x58 slipstream 0..1, +0x5c nitro / backfire timer, +0x6c on the lower
+ * road of a bridge crossing, +0x70 pit state, +0x78 pit slot, +0xe8 blink timer, +0xec flash
+ * timer, +0xfc darkness + fog + rain, +0x104 carries the flag, +0x108 police car, +0x1e4 brake
+ * light strength 0..10, +0x248 direction of travel, +0x250 steering, +0x268 sideways speed,
+ * +0x270 ground y, +0x274 car y, +0x290/+0x294 front / rear wheel scale, +0x2b0 body position,
+ * +0x2bc ground position, +0x2c8 rotation, +0x334 rotation Mtx34, +0x394 RGBA paint, +0x398
+ * wheels. */
 void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lodA,
                  unsigned lodB, int mirror, int nofx, float fade)
 {
@@ -888,8 +944,10 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
     float f, gmax, z, znear, sc, t9;
     float tv[3], v[3], rot[3], mtx[12], q[3], o[3];
 
+    /* cars drawn in this view so far / limit */
     if (G_S32(0x3f938) > G_S32(0x3f940))
         return;
+    /* replay or attract race: full detail at any distance */
     bright = (G_U8(0x3f928) & 1) || G_U8(0x3f98c) != 0;
     col = G_U32(0x3eb7c);
     r = AT_U8(C, 0x394);
@@ -897,8 +955,9 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
     b = AT_U8(C, 0x396);
     alpha = AT_U8(C, 0x397);
     f = AT_F32(C, 0x1e4);
+    /* dark, foggy or rainy: the lights are on */
     boost = AT_S32(C, 0xfc) > 1 && mirror == 0;
-    /* underbody glow colour */
+    /* rear light colour: brighter with the brakes (f) and with the lights on */
     if (boost) {
         if (f > 1.0f || G_F32(0x3e9f4) > 1.0f) {
             glowG = (int)(f * 25.0f / 10.0f + 10.0f);
@@ -926,6 +985,7 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
     aCol = (int)((float)(col >> 24) * fade);
     aBody = (int)((float)alpha * fade);
 
+    /* too far away, behind the camera or off screen: nothing to draw */
     fn_00037fe8((uint8_t *)G_PTR(0x3f0ec) + vp * 0x30, (float *)(C + 0x2bc), tv);
     mirrorY = (int)(AT_F32(C, 0x270) - (AT_F32(C, 0x274) - AT_F32(C, 0x270)));
     inCar = 0;
@@ -948,6 +1008,7 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
     G_U8(0x42760) = 'Y';
     G_U8(0x42764) = 'Z';
     G_U8(0x42768) = 'X';
+    /* less detail further away (at night the last step is skipped) */
     if (z < -500.0f) {
         if (lodB > 2)
             lodB = 2;
@@ -962,12 +1023,14 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
     }
     fn_00038a78(lodA);
     fn_00038a88(lodA);
+    /* in the shadow of a bridge: half the paint colour, unless it is dark or raining anyway */
     if (AT_S32(C, 0x6c) == 1 && !(G_F32(0x3ea00) > 1.0f) && !(G_F32(0x3ea0c) > 1.0f))
         fn_00004fb4((int)((float)r * 0.5f), (int)((float)g * 0.5f), (int)((float)b * 0.5f),
                     aBody);
     else
         fn_00004fb4(r, g, b, aBody);
     flash = 0;
+    /* flashing between two colours, unlit */
     if (AT_S32(C, 0xec) >= 1 && mirror == 0) {
         fc = AT_S32(C, 0xec) % 10 >= 6 ? G_U32(0x3eb80) : G_U32(0x3eb7c);
         fn_00004fb4(fc & 0xff, (fc & 0xff00) >> 8, (fc >> 16) & 0xff, fc >> 24);
@@ -989,6 +1052,7 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
         memcpy(main + 0x27c, C + 0x2c8, 12);
         memcpy(main + 0x270, C + 0x2b0, 12);
     }
+    /* the other body parts move with it */
     for (i = 1; i < 5; i++) {
         m = fn_00038818(base + i);
         memcpy(m + 0x27c, main + 0x27c, 12);
@@ -1018,6 +1082,7 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
                 fn_00004fb4(0, 0, 0, 0x9b);
                 fn_00038a98(0x90, -1, -1, 0, 0, 2);
             }
+            /* front lights: glowing (unlit, almost no fog) when they are on */
             if (boost) {
                 glDisable(GL_LIGHTING);
                 m1c_model_color();
@@ -1036,9 +1101,11 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
         fn_00038a88(lodB);
         near = z > -500.0f;
         if (bright || near) {
+            /* accessories */
             fn_00004fb4(col & 0xff, (col & 0xff00) >> 8, (col >> 16) & 0xff, aCol);
             fn_00038a98(base + 1, -1, -1, 0, 0, 2);
             if (mirror == 0 && extras == 1 && !inCar) {
+                /* driver: in the middle in the open-wheel car, else on one side */
                 S = (uint8_t *)G(0x47544) + kind * 0x18;
                 type = AT_S32(S, 0);
                 if (type == 0xb) {
@@ -1050,13 +1117,16 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
                     v[1] = 12.0f;
                     v[2] = 5.0f;
                 }
-                /* 0x7d if neither bright nor near (unreachable here) */
+                /* Helmet (0x7c) in the open-wheel car and, in time trial, in cars 4, 7 and 8
+                 * (mask 0x190); otherwise the driver's face. The original has a third case, the
+                 * small face 0x7d, for a car neither bright nor near, which cannot happen here. */
                 model = 0x7c;
                 if (type != 0xb &&
                     !(G_S32(0x3f9dc) == G_S32(0x3ebec) && (unsigned)type <= 8 &&
                       ((1u << type) & 0x190)))
                     model = AT_S32(C, 4);
                 m1c_draw_attach(C, main, v, model);
+                /* time trial: co-driver in cars 1, 4, 5 and 8 (mask 0x132) of human players */
                 type = AT_S32(S, 0);
                 if (G_S32(0x3f9dc) == G_S32(0x3ebec) && (unsigned)type <= 8 &&
                     ((1u << type) & 0x132) && AT_S32(C, 0x30) != -1) {
@@ -1067,6 +1137,7 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
                     m1c_draw_attach(C, main, v, model);
                 }
             }
+            /* windows, with the reflection texture 0xae */
             if (mirror == 0 && !inCar && (near || G_S32(0x3e9b0) < 2 || bright)) {
                 fn_00004fb4(0x9b, 0x9b, 0xff, a155);
                 fn_00038a98(base + 4, 0xae, -1, 0, 0, 2);
@@ -1074,7 +1145,7 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
         }
     }
 
-    /* wheels (not when this car carries the active camera, mode 3) */
+    /* wheels, unless the car is up in the pits (state 3): the pit crew draws them then */
     ownCam = 0;
     if (AT_S32(C, 0x70) == 3) {
         uint8_t *w = (uint8_t *)G_PTR(0x3f0ac) + AT_S32(C, 0x78) * 0x34;
@@ -1083,6 +1154,7 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
     if (!ownCam && wheels == 1 && !inCar) {
         fn_00004fb4(col & 0xff, (col & 0xff00) >> 8, (col >> 16) & 0xff, aCol);
         m = fn_00038818(0x73);
+        /* rear wheels, then the front ones when nearer */
         if (z > -700.0f || bright) {
             AT_F32(m, 0x288) = AT_F32(C, 0x294) * AT_F32(main, 0x288);
             AT_F32(m, 0x298) = AT_F32(main, 0x298) * AT_F32(C, 0x294);
@@ -1095,6 +1167,7 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
                 AT_F32(m, 0x2a8) = AT_F32(main, 0x2a8) * AT_F32(C, 0x290);
                 S = (uint8_t *)G(0x47544) + kind * 0x18;
                 m1c_draw_wheel(m, C, 0, mirror, -15.0f, base + 6);
+                /* open-wheel car: both faces of the front wheels can be seen */
                 if (AT_S32(S, 0) == 0xb) {
                     AT_F32(m, 0x280) = AT_F32(C, 0x3a8) + 180.0f;
                     fn_00038a98(0x73, base + 6, -1, 0, 0, 2);
@@ -1108,7 +1181,7 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
         }
     }
 
-    /* underbody glow */
+    /* rear lights: unlit and without fog when braking hard or with the lights on */
     if ((z > -1500.0f || boost || bright) && !inCar) {
         fn_00004fb4(glowR, glowG, 0, glowA);
         if (AT_F32(C, 0x1e4) > 7.0f || boost) {
@@ -1128,7 +1201,8 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
     fn_00038a78(lodB);
     fn_00038a88(lodB);
 
-    /* swinging rear spoiler / flag (model 0x7b, position kept in 0x47244) */
+    /* capture the flag: the flag (model 0x7b) swings behind its carrier. Its position is kept
+     * in 0x47244 so it stays there when it is dropped. 0x3f9a0 phase, 0x3f9a4 amplitude. */
     if (AT_S32(C, 0x104) != 0 && G_S32(0x3f9dc) == G_S32(0x3ebe0) && G_U8(0x3fab8) == 0) {
         float s, t[3];
         fn_00004fb4(col & 0xff, (col & 0xff00) >> 8, (col >> 16) & 0xff, aCol);
@@ -1151,7 +1225,7 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
     if (nofx != 0)
         goto done;
 
-    /* police siren bar + flashing light (race mode G_S32(0x3ebe4)) */
+    /* hot pursuit: police livery (0x75), siren bar (0x77) and its flashing light */
     if (G_S32(0x3f9dc) == G_S32(0x3ebe4) && AT_S32(C, 0x108) != 0) {
         float t[3], p[3];
         fn_00004fb4(col & 0xff, (col & 0xff00) >> 8, (col >> 16) & 0xff, aCol);
@@ -1224,7 +1298,8 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
     if (mirror != 0)
         goto done;
 
-    /* brake lights: two additive camera-facing sprites */
+    /* nitro / backfire flames: a flickering additive sprite at each exhaust (closer together on
+     * car models 7..9) */
     if (AT_S32(C, 0x5c) >= 1) {
         fn_000042b0(1, 0x201 /* GL_LESS */, 0);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE);
@@ -1251,7 +1326,8 @@ void fn_0001ed34(int car, int kind, int vp, int wheels, int extras, unsigned lod
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
 
-    /* exhaust smoke puffs (model 0x7f), amount C+0x58 */
+    /* slipstream: streaks of wind (model 0x7f with the plain texture 0x9a) at random places
+     * behind the car, more and longer with the slipstream strength C+0x58 */
     if (AT_F32(C, 0x58) > 0.0f && G_U8(0x3fab8) == 0) {
         m = fn_00038818(0x7f);
         AT_F32(m, 0x288) = AT_F32(C, 0x58) * 6.0f;
@@ -1287,15 +1363,19 @@ done:
     G_S32(0x3f938) = G_S32(0x3f938) + 1;
 }
 
-/* 0x000209e8 -- registers the race touch-control areas with fn_00004500 (x, y, radius, id,
- * enabled, icon, flag) for the current screen size W = G_S32(0x40368), H = G_S32(0x40374)
- * (guess: Race_SetupTouchControls). Mode G_S32(0x3f848) == 9 uses a reduced layout;
- * G_U8(0x3e9a0) & 1 selects the small control size. */
+/* 0x000209e8 -- registers the touch-control areas of the current screen with fn_00004500 (x, y,
+ * radius, id, enabled, icon, draw flag) for the screen size W = G_S32(0x40368), H =
+ * G_S32(0x40374). Ids: 1 brake / back, 2 accelerate / ok, 3 left, 4 right, 5 down, 6 up, 7 nitro,
+ * 10 and 0xb pause / help, 0xc steering slider, 0xd tap in the middle = ok, 0xe the iOS rating
+ * prompt. G_U8(0x3e9a0) & 1 selects the small control size. 3DS: none of them is drawn;
+ * feed_buttons (game_main.c) presses the areas for the physical buttons, so the positions still
+ * matter. */
 void fn_000209e8(void)
 {
     int en, small;
     float r;
 
+    /* help page: next, back, exit */
     if (G_S32(0x3f848) == 9) {
         fn_00004500((float)(G_S32(0x40368) - 0x80), (float)(G_S32(0x40374) - 0x20), 100.0f, 2,
                     1, 8, 0);
@@ -1304,7 +1384,7 @@ void fn_000209e8(void)
         fn_00004500(32.0f, 32.0f, 32.0f, 0xe, 0, 4, 0);
         return;
     }
-    /* steering / accelerate cluster in the bottom-right corner */
+    /* nitro, brake and accelerate in the bottom-right corner */
     if (G_U8(0x3e9a0) & 1) {
         fn_00004500((float)(G_S32(0x40368) - 0x20), (float)(G_S32(0x40374) - 0x60), 32.0f, 7,
                     1, 8, 0);
@@ -1320,9 +1400,13 @@ void fn_000209e8(void)
         fn_00004500((float)(G_S32(0x40368) - 0x30), (float)(G_S32(0x40374) - 0x30), 48.0f, 2,
                     1, 8, 1);
     }
+    /* left and right halves of the screen */
     fn_00004500((float)(G_S32(0x4036c) / 2), (float)G_S32(0x40378), 64.0f, 3, 1, 2, 0);
     fn_00004500((float)(G_S32(0x40368) - G_S32(0x4036c) / 2), (float)G_S32(0x40378), 64.0f, 4,
                 1, 3, 0);
+    /* Up / down are large areas in the middle of the screen where there is something to choose
+     * with them (name entry, track select, chaser / target) and in the race, which also has the
+     * steering slider. Elsewhere they are small, and a tap in the middle means ok. */
     if ((G_S32(0x3f848) == 4 && G_S32(0x3fa24) == 0x18) || (G_U8(0x3f90c) & 1) ||
         (G_S32(0x3fa24) == 0x14 && G_S32(0x3f9dc) == G_S32(0x3ebe4)) || G_S32(0x3f848) == 5 ||
         G_S32(0x3f848) == 8) {
@@ -1343,9 +1427,10 @@ void fn_000209e8(void)
     fn_00004500(32.0f, 32.0f, 32.0f, 0xe, 1, 6, 1);
 }
 
-/* 0x00020f08 -- pause handling after a frame: when fn_00004540() reports a pause request
- * (or the paused flag G_U8(0x3e914) is already set) draws the pause screen (fn_00020f70);
- * then fn_0000436c(0) / fn_0000442c() (guess: Race_HandlePause). */
+/* 0x00020f08 -- draws the frame, with pause handling: enters pause when it was requested (the
+ * use of 0x5c1e2 is unknown), then draws through fn_00020f70, which shows either the game or the
+ * pause screen. 0x3e914 is the tick's render flag; while paused it is forced on. fn_0000442c then
+ * hit-tests the touch buttons for the next tick. */
 void fn_00020f08(void)
 {
     if ((uint8_t)fn_00004540() == 0 && G_U8(0x5c1e2) != 0)

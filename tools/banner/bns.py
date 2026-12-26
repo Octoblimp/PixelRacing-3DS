@@ -12,6 +12,9 @@ def _clamp(v):
     return -32768 if v < -32768 else 32767 if v > 32767 else v
 
 
+# Offsets inside the INFO block count from just after its 8-byte tag + size, hence the
+# "8 +" below. Each channel entry points at its sample data and its ADPCM block (16 predictor
+# coefficients, gain, initial predictor/scale, then the two history samples).
 def decode_bns(d):
     if d[:4] != b"BNS ":
         raise ValueError("not BNS")
@@ -29,6 +32,8 @@ def decode_bns(d):
         src = data[sdata_off:]
         out = []
         p = 0
+        # DSP-ADPCM frame: one header byte (predictor pair in the high nibble, scale shift in the
+        # low one) and 7 bytes of 4-bit samples, high nibble first.
         while len(out) < nsamples:
             ps = src[p]
             p += 1

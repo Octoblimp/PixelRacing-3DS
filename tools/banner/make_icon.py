@@ -5,6 +5,9 @@ Renders the first frame of icon.brlyt: each picture pane is its texture stretche
 rectangle, rotated by its z rotation, alpha-blended in layout order. The Wii icon is 128x96-ish
 (Picture_00 is the 170x96 background); the 3DS icon is square, so the centre is cropped.
 
+Needs the icon's .tpl textures dumped to .png first (tools/banner/tpl.py). Note that
+tools/banner/make_banner.py draws its own icon to the same default path.
+
 Usage: python -I tools/banner/make_icon.py [--wii build/banner/wii] [--out "3DS Files/meta/icon.png"]
 """
 import argparse
@@ -16,7 +19,7 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import brlyt  # noqa: E402
 
-SCALE = 4  # supersample
+SCALE = 4  # supersampling: canvas pixels per layout unit
 
 
 def uv_crop(tex, uv):
@@ -51,7 +54,7 @@ def main():
     texs = [Image.open(os.path.join(arc, "timg", os.path.splitext(t)[0] + ".png")).convert("RGBA")
             for t in lay["textures"]]
     W, H = 170, 112  # background pane (170x96) is stretched to fill this
-    first = True
+    first = True     # the first picture drawn is the background
     canvas = Image.new("RGBA", (W * SCALE, H * SCALE), (0, 0, 0, 255))
     for p in lay["panes"]:
         if p["kind"] != "pic1" or not p["visible"]:

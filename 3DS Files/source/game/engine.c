@@ -10,6 +10,14 @@
 /* Currently bound texture name cache (slot 0x3e95c), -1 = unknown. */
 #define ENG_BOUND G_S32(0x40608)
 
+/* Other globals this file owns:
+ *   0x427fc / 0x42800   framebuffer width / height as the iPhone held it (portrait), set by
+ *                       app_init; packed copy at 0x42938 (u16 width, u16 height)
+ *   0x40368 / 0x40374   virtual screen width / height that all 2D drawing uses;
+ *                       halves at 0x4036c / 0x40378
+ *   0x482c0 paused, 0x482c1 pause requested, 0x482c4 clock base, 0x482c8 clock at the pause
+ *   0x42838 2D ortho matrix, 0x42878 perspective matrix (both GL 4x4), 0x4279c view Mtx34 */
+
 /* 0x000027c0 -- main(): NSAutoreleasePool + UIApplicationMain. The 3DS main loop lives in
  * the platform layer (game_main.c / sys.c); this only remains for completeness. */
 int fn_000027c0(int p1, int p2) {
@@ -18,7 +26,8 @@ int fn_000027c0(int p1, int p2) {
     return 0;
 }
 
-/* 0x00003ccc -- sets flag 0x3f814 */
+/* 0x00003ccc -- ask for the iOS "do you like this app" prompt (flag 0x3f814). The port has no
+ * such prompt: app_tick clears the flag every tick. */
 void fn_00003ccc(void) {
     G_U8(0x3f814) = 1;
 }
@@ -108,11 +117,12 @@ void fn_00003ea4(int p1) {
     glLightfv(GL_LIGHT0, GL_SPECULAR, d);
 }
 
-/* 0x00003f24 -- read one RGBA pixel at (x, y) (y from the top) into out[4] */
+/* 0x00003f24 -- read one RGBA pixel at (x, y) (y from the top) into out[4]. The port's
+ * glReadPixels always returns black. */
 void fn_00003f24(int p1, int p2, int p3) {
     uint8_t px[4];
     uint8_t *out = (uint8_t *)p3;
-    int y = (int)((~(uint32_t)p2 | 0xffff0000u) + G_U16(0x42938));
+    int y = (int)((~(uint32_t)p2 | 0xffff0000u) + G_U16(0x42938));   /* height - 1 - y */
     glFlush();
     glReadPixels(p1, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
     out[0] = px[0];
@@ -199,7 +209,9 @@ void fn_000042b0(int p1, int p2, int p3) {
     glDisable(GL_DEPTH_TEST);
 }
 
-/* 0x000042e0 -- reset frame/timing counters */
+/* 0x000042e0 -- reset frame/timing counters. 0x3f830 is the time of the last frame, 0x3e918
+ * "draw this tick", 0x3e91c "first frame" (app_tick then does one full clear). The others are
+ * counters whose exact use is unknown. */
 void fn_000042e0(void) {
     G_S32(0x3f830) = fn_00004208();
     G_S32(0x3f82c) = 0;
@@ -236,7 +248,9 @@ void fn_00004414(char *out) {
 
 /* 0x0000442c -- touch buttons: hit-test the 20 buttons at 0x40388 against the 10 touches.
  * Button (0x20): float x, y, r; float relx @0xc, rely @0x10; u8 held @0x14,
- * u8 pressed @0x15 (edge), u8 active @0x16, u8 @0x17, u8 @0x18, int @0x1c */
+ * u8 pressed @0x15 (edge), u8 active @0x16, u8 @0x17, u8 @0x18, int @0x1c.
+ * The hit area is a square of half-size r; relx/rely are the touch's place in it, -1..1.
+ * On the port a physical button presses one by faking a touch at its centre (game_main.c). */
 void fn_0000442c(void) {
     uint8_t *btns = G(0x40388);
     uint8_t *touch = G(0x4268c);
@@ -249,7 +263,7 @@ void fn_0000442c(void) {
             for (i = 0; i < 10; i++) {
                 uint8_t *t = touch + i * 0x14;
                 float x, y, tx, ty;
-                if (AT_U8(t, 0) == 0)
+                if (AT_U8(t, 0) == 0)   /* finger not down */
                     continue;
                 x = AT_F32(b, 0);
                 tx = AT_F32(t, 4);
@@ -271,12 +285,13 @@ void fn_0000442c(void) {
                 AT_U8(b, 0x15) = 0;
             }
         }
-        if (off == 0x260)
+        if (off == 0x260)   /* button 19, the last one */
             return;
     }
 }
 
-/* 0x00004500 -- define touch button idx */
+/* 0x00004500 -- define touch button idx: centre (x, y) and half-size r in virtual screen units,
+ * p5 -> +0x17, p6 -> +0x1c */
 void fn_00004500(float x, float y, float r, int idx, int p5, int p6, int p7) {
     uint8_t *b = (uint8_t *)G(0x40388) + idx * 0x20;
     AT_F32(b, 0) = x;
@@ -334,6 +349,7 @@ int fn_000045a4(void) {
         return 0;
     G_U8(0x482c0) = 0;
     t = fn_00004208();
+    /* The paused flag is already clear, so t is the running clock and not the frozen one. */
     G_S32(0x482c4) = t - G_S32(0x482c8) + G_S32(0x482c4);
     return 1;
 }
@@ -451,7 +467,8 @@ float fn_00004810(float x) {
 }
 
 /* 0x00004838 -- create an empty RGBA render texture of w x h (padded to POT).
- * tex: {GLuint name, float potW, potH, w, h, u, v}; flags pick the wrap modes. */
+ * tex: {GLuint name, float potW, potH, w, h, u, v}. Wrap flags: 0x10 / 0x20 repeat S / T,
+ * 0x40 / 0x80 mirror S / T, otherwise clamp. */
 void fn_00004838(int tex, int w, int h, int flags) {
     uint8_t *t = (uint8_t *)tex;
     float fw = (float)w, fh = (float)h;
@@ -488,15 +505,17 @@ void fn_00004838(int tex, int w, int h, int flags) {
                  GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 }
 
-/* romfs:/textures.txt: "name origW origH potW potH fmt" per texture (platform cache). */
+/* romfs:/textures.txt: "name origW origH potW potH fmt" per texture. A .t3x only knows its padded
+ * power-of-two size, and the game needs the size of the image inside it. */
 typedef struct {
     char name[48];
     int w, h;
 } EngTexInfo;
 
 static EngTexInfo *eng_texinfo;
-static int eng_texinfo_n = -1;
+static int eng_texinfo_n = -1;   /* -1 = file not read yet (done on the first lookup) */
 
+/* Reads the whole list. A missing file leaves it empty: textures then count as unpadded. */
 static void eng_texinfo_load(void) {
     char line[160];
     int cap = 0;
@@ -525,6 +544,7 @@ static void eng_texinfo_load(void) {
     fclose(f);
 }
 
+/* Entry of texture `name` (no extension), or NULL. */
 static const EngTexInfo *eng_texinfo_find(const char *name) {
     if (eng_texinfo_n < 0)
         eng_texinfo_load();
@@ -539,7 +559,8 @@ static const EngTexInfo *eng_texinfo_find(const char *name) {
  * and uploaded RGBA8 (flags & 1) or RGBA4444. Here the romfs .t3x is already POT-padded the
  * same way; w/h (+0xc/+0x10) are the ORIGINAL image size from textures.txt, potW/potH
  * (+4/+8) the real texture size, so u/v = w/potW, h/potH address the image exactly.
- * *pixels receives the decoded bitmap on iOS (the only caller frees it): NULL here. */
+ * *pixels receives the decoded bitmap on iOS (the only caller frees it): NULL here.
+ * The other flags are the wrap modes of fn_00004838. */
 void fn_000049a0(int p1, int p2, int p3, int p4) {
     int id = p1;
     const char *name = (const char *)p2;
@@ -569,6 +590,7 @@ void fn_000049a0(int p1, int p2, int p3, int p4) {
     if (!ok)
         sys_log("engine: texture %s failed to load\n", name);
 
+    /* Image size from the list, or the texture's own size when it is not in there. */
     info = eng_texinfo_find(name);
     if (info) {
         fw = (float)info->w;
@@ -791,7 +813,8 @@ void fn_00005354(int tex, float x, float y, float w, float h, float z, int flags
 
 /* 0x00005394 -- draw text with the font in texture slot 0 (16 x 8 cells of ASCII 32..127,
  * per-char u start at 0x48460 and width at 0x482e0); returns the width. nodraw: measure only
- * (and leaves GL state alone). */
+ * (and leaves GL state alone). Scale 1 is a 40 unit high cell. u start and width are in
+ * texture units and cover only the inked part of a cell, so the spacing is proportional. */
 float fn_00005394(float x, float y, float z, int str, float sx, float sy, int nodraw) {
     const char *s = (const char *)str;
     float *vtx = G(0x40318);
@@ -818,8 +841,10 @@ float fn_00005394(float x, float y, float z, int str, float sx, float sy, int no
             float cu = G_F32(0x48460 + i * 4);
             float adv = cw * 16.0f * wsc;
             float ue = cu + cw;
+            /* Inset a little at the top and bottom so the neighbouring rows do not bleed in. */
             float vt = (float)row * 0.125f + u2f(0x3a800000); /* + 1/1024 */
             float vbm = vt + u2f(0x3df80000);                /* + 0.121094 */
+            /* Keep the blank lead-in between the cell's left edge and the glyph. */
             float x0 = cx + (cu + (float)col * -0.0625f) * 16.0f * wsc;
             tc[0] = cu;
             tc[1] = vt;
@@ -937,6 +962,7 @@ int fn_00005794(void *out, const char *name, int text) {
         *pout = NULL;
         return 0;
     }
+    /* Opened once only for the size, then again to read it, as the original does. */
     fseek(f, 0, SEEK_END);
     size = (int)ftell(f);
     fclose(f);

@@ -10,12 +10,13 @@ import sys
 
 def main(src, dst):
     d = open(src, "rb").read()
+    # DOL header: file offsets, addresses and sizes of 7 text and 11 data sections, then BSS, entry
     offs = struct.unpack(">18I", d[0x00:0x48])
     addrs = struct.unpack(">18I", d[0x48:0x90])
     sizes = struct.unpack(">18I", d[0x90:0xD8])
     bss_addr, bss_size, entry = struct.unpack(">III", d[0xD8:0xE4])
 
-    segs = []  # (vaddr, data, filesz, memsz, flags)
+    segs = []  # (vaddr, data, filesz, memsz, flags: 5 = R+X, 6 = R+W)
     for i in range(18):
         if sizes[i]:
             segs.append((addrs[i], d[offs[i]:offs[i] + sizes[i]], sizes[i], sizes[i], 5 if i < 7 else 6))
@@ -28,6 +29,7 @@ def main(src, dst):
     ehsz, phsz = 52, 32
     data_off = ehsz + phsz * len(segs)
     out = bytearray()
+    # ELF32 big-endian executable for PowerPC (machine 20), program headers only
     out += b"\x7fELF" + bytes([1, 2, 1, 0]) + bytes(8)
     out += struct.pack(">HHIIIIIHHHHHH", 2, 20, 1, entry, ehsz, 0, 0x80000000, ehsz, phsz, len(segs), 40, 0, 0)
     body = bytearray()

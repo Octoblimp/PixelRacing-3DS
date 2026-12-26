@@ -8,7 +8,8 @@ unencrypted copy). Output:
   <out>/titles.txt            IMET channel names (one per language)
   <out>/banner/  icon/        the U8 archives (arc/blyt/*.brlyt, arc/anim/*.brlan, arc/timg/*.tpl)
   <out>/sound.bns             banner sound (BNS, DSP-ADPCM), or sound.bin if not BNS
-Later stages (TPL/BRLYT/BRLAN decoding, CGFX writing) build on this output (#33/#34).
+tools/banner/make_banner.py builds the 3DS banner from this output, once bns.py has decoded
+sound.bns to sound.wav.
 """
 import argparse
 import glob
@@ -19,7 +20,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from wii_unpack import lz77, u8_extract, u8_list  # noqa: E402
 
-U8 = b"\x55\xAA\x38\x2D"
+U8 = b"\x55\xAA\x38\x2D"      # U8 archive magic
 
 
 def unwrap(data):
@@ -47,9 +48,11 @@ def main():
     imet = d.find(b"IMET")
     if imet < 0:
         raise SystemExit("no IMET header found")
+    # The IMET magic sits 0x40 into its header; ten names of 42 UTF-16 characters start at 0x5C.
     base = imet - 0x40
     names = [d[base + 0x5C + i * 0x54:base + 0x5C + (i + 1) * 0x54].decode("utf-16-be").rstrip("\0")
              for i in range(10)]
+    # The archive after the header holds banner.bin, icon.bin and sound.bin.
     u8 = d.find(U8, imet)
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "titles.txt"), "w", encoding="utf-8", newline="\n") as f:

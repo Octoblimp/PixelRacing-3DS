@@ -14,13 +14,13 @@ typedef struct {
     uint32_t last_ms;    /* when this player's input last arrived */
 } PlayerRing;
 
-static bool s_on, s_loop;
+static bool s_on, s_loop; /* lockstep running; loopback test */
 static int s_players, s_local;
 static uint32_t s_tick;   /* the next tick to simulate */
 static uint32_t s_sent;   /* the next tick this console submits input for */
 static PlayerRing s_ring[NR_MAX_PLAYERS];
 static uint32_t s_check[RING]; /* own state checksum per tick */
-static uint32_t s_desyncs, s_stalls;
+static uint32_t s_desyncs, s_stalls;   /* for the log */
 
 /* Packet: type, player, count, pad, first tick (LE u32), then count x NrInput. */
 typedef struct {
@@ -29,11 +29,13 @@ typedef struct {
     NrInput in[NR_RESEND];
 } InputMsg;
 
+/* A console's race checksum after `tick`. */
 typedef struct {
     uint8_t type, player, pad[2];
     uint32_t tick, hash;
 } CheckMsg;
 
+/* Keeps player p's input for `tick`; have() asks whether it is there. */
 static void store(int p, uint32_t tick, const NrInput *in) {
     PlayerRing *r = &s_ring[p];
     r->tick[tick & (RING - 1)] = tick + 1;
@@ -83,7 +85,7 @@ void nr_poll(void) {
     uint16_t from;
     int n;
     while ((n = net_recv(buf, sizeof buf, &from)) > 0) {
-        if (buf[0] == MSG_INPUT && n >= 8) {
+        if (buf[0] == MSG_INPUT && n >= 8) {   /* 8 = InputMsg without its inputs */
             const InputMsg *m = (const InputMsg *)buf;
             int p = m->player, cnt = m->count;
             if (p >= s_players || p == s_local || cnt > NR_RESEND || n < 8 + cnt * (int)sizeof(NrInput))
@@ -96,6 +98,7 @@ void nr_poll(void) {
             s_ring[p].last_ms = sys_ms();
         } else if (buf[0] == MSG_CHECK && n >= (int)sizeof(CheckMsg)) {
             const CheckMsg *m = (const CheckMsg *)buf;
+            /* 0 = this console has no checksum for that tick, nothing to compare */
             uint32_t mine = s_check[m->tick & (RING - 1)];
             if (m->tick < s_tick && s_tick - m->tick < RING && mine && mine != m->hash) {
                 if (s_desyncs++ < 8)
@@ -109,6 +112,8 @@ void nr_poll(void) {
 
 void nr_submit(const NrInput *in) {
     if (!s_on) return;
+    /* While the race waits, s_tick stands still and no new input is taken, but the packet
+     * below still goes out: another console may be waiting for one that was lost. */
     if (s_sent <= s_tick + NR_DELAY) {
         store(s_local, s_sent, in);
         if (s_loop) {
@@ -161,6 +166,7 @@ void nr_advance(uint32_t hash) {
     s_tick++;
 }
 
+/* Only after half a second without a packet, so a short hiccup shows no message. */
 uint32_t nr_waiting(void) {
     uint32_t w = 0, now = sys_ms();
     for (int p = 0; p < s_players; p++)

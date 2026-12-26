@@ -35,11 +35,13 @@ public class ExportFunctions extends GhidraScript {
             while (it.hasNext() && !monitor.isCancelled()) {
                 Function f = it.next();
                 if (f.isThunk() || f.isExternal()) continue;
+                // imports called, through their stubs if need be
                 TreeSet<String> callees = new TreeSet<>();
                 for (Function c : f.getCalledFunctions(monitor)) {
                     Function t = c.isThunk() ? c.getThunkedFunction(true) : c;
                     if (t != null && t.isExternal()) callees.add(t.getName());
                 }
+                // string constants the function's instructions refer to
                 TreeSet<String> strs = new TreeSet<>();
                 for (Instruction ins : currentProgram.getListing().getInstructions(f.getBody(), true)) {
                     for (Reference r : ins.getReferencesFrom()) {
@@ -51,6 +53,7 @@ public class ExportFunctions extends GhidraScript {
                     }
                 }
                 String name = f.getName(true);
+                // class: the last import (in name order) with a known prefix decides
                 String cls = "game";
                 if (name.startsWith("-[") || name.startsWith("+[")
                         || (!f.getParentNamespace().isGlobal() && f.getParentNamespace().getName().matches("[A-Z][A-Za-z_]+"))) cls = "objc";

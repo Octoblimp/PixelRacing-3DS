@@ -38,6 +38,7 @@ def main():
     ap.add_argument("--out", default=os.path.join(root, "decomp", "symbols.csv"))
     a = ap.parse_args()
 
+    # rows already in the CSV win over anything worked out below
     old = {}
     if os.path.exists(a.out):
         with open(a.out, newline="") as f:
@@ -74,6 +75,8 @@ def main():
                 kind = "platform-objc"
             elif src == "wii.m":
                 kind = "shim"
+            # a direct GL call does not make a function platform code: drawing code of the game
+            # (it has strings) calls GL too
             elif cls in ("gl", "al", "aq", "ui", "objc") and not src.endswith(".c"):
                 kind = "platform-" + cls if cls != "gl" or not strings else "game"
             else:
@@ -92,6 +95,7 @@ def main():
         w = csv.DictWriter(f, fieldnames=["addr", "size", "name", "class", "src_file", "status", "notes"])
         w.writeheader()
         w.writerows(rows)
+    # summary: count and bytes per class
     by = {}
     for r in rows:
         k = r["class"]

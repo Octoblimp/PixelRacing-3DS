@@ -51,6 +51,7 @@ public class FixupIOS extends GhidraScript {
         println("softfp prototypes set: " + n);
     }
 
+    // Give an import a fixed signature with softfp parameter storage.
     private void sig(Function f, DataType ret, DataType... args) throws Exception {
         List<ParameterImpl> ps = new ArrayList<>();
         for (int i = 0; i < args.length; i++) ps.add(new ParameterImpl("a" + i, args[i], currentProgram));

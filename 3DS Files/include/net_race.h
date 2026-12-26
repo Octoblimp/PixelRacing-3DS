@@ -18,8 +18,8 @@
 #include <stdint.h>
 
 #define NR_MAX_PLAYERS 4
-#define NR_DELAY 3
-#define NR_RESEND 12
+#define NR_DELAY 3          /* ticks: 50 ms, the time an input has to reach the others */
+#define NR_RESEND 12        /* ticks of input per packet: 200 ms may be lost in a row */
 #define NR_CHECK_TICKS 60
 
 /* One player's controls for one game tick: what the race reads from the player's input block
@@ -37,7 +37,7 @@ void nr_stop(void);
 bool nr_active(void);
 int nr_players(void);
 int nr_local(void);
-uint32_t nr_tick(void);
+uint32_t nr_tick(void); /* the next tick to simulate, from 0 */
 
 /* Reads the network (call once per game tick). */
 void nr_poll(void);

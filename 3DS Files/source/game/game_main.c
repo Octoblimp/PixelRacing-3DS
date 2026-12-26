@@ -20,7 +20,7 @@
 
 void snd_shutdown(void); /* m_35df8.c */
 
-uint8_t *g_img;
+uint8_t *g_img;   /* the memory image; G(addr) in ios.h points into it */
 
 /* ---------------------------------------------------------------- memory image */
 
@@ -34,6 +34,8 @@ static const struct { uint32_t lo, hi; } k_reloc[] = {
     {0x3e870, 0x3f3f0}, /* __data */
 };
 
+/* Loads the image and turns the iOS addresses in the sections above into real pointers. The
+ * game cannot run without it, so a missing file stops here. */
 void ios_image_init(void) {
     const uint32_t size = IMG_HI - IMG_LO;
     g_img = calloc(1, size);
@@ -66,6 +68,7 @@ void ios_image_init(void) {
  * the regular heap, which is far larger. Falls back to the other heap when one is full. */
 #define LINEAR_MAX (1u << 20)
 
+/* In linear memory? The OS maps it at 0x14000000 or, for newer titles, 0x30000000. */
 static bool is_linear(const void *p) {
     uintptr_t a = (uintptr_t)p;
     return (a >= 0x14000000 && a < 0x1C000000) || (a >= 0x30000000 && a < 0x40000000);
@@ -88,6 +91,8 @@ void ios_free(void *p) {
     else free(p);
 }
 
+/* Bundle file name -> romfs path. Folders are dropped (the iOS bundle is flat too) and every
+ * image format becomes the converted .t3x. */
 const char *ios_res_path(const char *name, char *buf, int bufsize) {
     const char *base = strrchr(name, '/');
     base = base ? base + 1 : name;
@@ -99,6 +104,7 @@ const char *ios_res_path(const char *name, char *buf, int bufsize) {
     return buf;
 }
 
+/* Folder on the SD card for settings and logs, created on first use. */
 const char *ios_doc_dir(void) {
     static bool made;
     if (!made) {
@@ -117,6 +123,7 @@ const char *ios_doc_dir(void) {
  * progress from the builds that saved to the SD card carries on. */
 static int s_save_arch = -1; /* -1 not decided, 0 SD card, 1 save data */
 
+/* Copies `name` from the SD card into the mounted save data, unless a copy is there already. */
 static void save_take_over(const char *name) {
     char from[64], to[64];
     snprintf(from, sizeof from, "%s/%s", ios_doc_dir(), name);
@@ -177,11 +184,11 @@ uint32_t ios_ms(void) { return sys_ms(); }
 
 /* ---------------------------------------------------------------- input */
 
-/* ProcessTouches: (touch / view size) * virtual size. The view is the iOS landscape view
- * (480x320 or 1024x768 by bit 0 of 0x3f83c); here it is whatever input.c reports, already in
- * virtual-screen units. Table entry: {u8 active; float x, y, prevx, prevy}. */
 static bool racing(void);
 
+/* ProcessTouches: (touch / view size) * virtual size. The view was the iOS landscape view
+ * (480x320 or 1024x768 by bit 0 of 0x3f83c); input.c already reports 0..1 fractions of it.
+ * Table entry (0x14 bytes, 10 of them): {u8 active; float x, y, prevx, prevy}. */
 static void feed_touches(void) {
     InputTouch t[INPUT_MAX_TOUCHES];
     int n = input_touches(t, INPUT_MAX_TOUCHES);
@@ -225,19 +232,21 @@ static void feed_touches(void) {
  *   idx 14    -> fn_00003ccc, the iOS "rate this app" prompt (0x3f814): not mapped
  * The menus read the same buttons (fn_00030bf4): 3/4 left/right, 6/5 up/down, 2 ok, 1 back.
  * A held 3DS button presses its game button by holding a virtual touch on its centre, so it
- * works wherever the game has that button active and does nothing elsewhere. */
-/* The game's button indexes, and which 3DS keys press them. In a race gas, brake and nitro
- * are the player's choice (controls.c) and the Circle Pad only steers; in the menus and on
- * the pause screen A/B are always OK/back and the Circle Pad moves through the lists. */
+ * works wherever the game has that button active and does nothing elsewhere.
+ *
+ * In a race gas, brake and nitro are the player's choice (controls.c) and the Circle Pad only
+ * steers; in the menus and on the pause screen A/B are always OK/back and the Circle Pad moves
+ * through the lists. */
 enum { BTN_BRAKE = 1, BTN_GAS = 2, BTN_LEFT = 3, BTN_RIGHT = 4, BTN_DOWN = 5, BTN_UP = 6,
        BTN_NITRO = 7, BTN_PAUSE = 11 };
-enum { NSLOTS = 8 };
+enum { NSLOTS = 8 };   /* input.c bindings used by feed_buttons */
 
 /* Racing and not paused (0x3f9e0 is the race's pause flag). */
 static bool racing(void) {
     return G_S32(0x3f848) == 5 && G_S32(0x3f840) == 7 && !G_U8(0x3f9e0);
 }
 
+/* Lets `keys` press game button idx this tick, or nothing while the game has it inactive. */
 static void bind_key(int slot, int idx, uint32_t keys) {
     float vw = (float)G_S32(0x40368), vh = (float)G_S32(0x40374);
     const uint8_t *b = (const uint8_t *)G(0x40388) + idx * 0x20;
@@ -282,12 +291,14 @@ static void feed_buttons(void) {
  * Circle Pad, the D-pad or the tilt of the console), and accel[1] is set to the value that
  * produces exactly that, with the calibration held at 0. The per-car handling and the
  * blending with the game's auto-steer stay the game's own. accel[2] tilts the horizon by its
- * cosine: 0 keeps it level. accel[0] keeps the console's pitch, as the iPhone's did. */
+ * cosine: 0 keeps it level. accel[0] keeps the console's pitch, as the iPhone's did, but
+ * nothing in the game reads it. */
 static void feed_steering(void) {
     float g[3];
     input_accel_g(g);
     float m = controls_steer();
     float a = fabsf(m);
+    /* the two formulas above solved for the tilt; 1.01 keeps a tiny input over the dead zone */
     float v = a > 0.0f ? (30.0f * a + 1.01f) / 1.2f + 2.0f : 0.0f;
     G_F32(0x42754) = (float)(int)(-g[1] * 90.0f);
     G_F32(0x42758) = m < 0.0f ? -v : v;
@@ -326,8 +337,10 @@ static void log_state(void) {
     }
 }
 
-/* drawFrame without the iOS pacing (sys.c paces by vsync): the first call runs the
- * one-time init fn_00004254(1); after that every call is one 60 Hz game tick. */
+/* drawFrame without the iOS pacing (sys.c decides how many ticks to run): the first call only
+ * clears the screen (fn_00004254(1)); after that every call is one 60 Hz game tick. `render` is
+ * false for catch-up ticks, which step the game without drawing. The input feeders come first
+ * because the tick reads what they write. */
 void app_tick(bool render) {
     input_update();
     ng_lobby_tick();

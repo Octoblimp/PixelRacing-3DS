@@ -1,5 +1,6 @@
-/* Module 0x00020f70..0x00028a58: race HUD / pause overlay, menus, bitmap-font text, touch
- * buttons, minimap. Functional translation of the iOS armv7 build (see docs/TRANSLATION.md).
+/* Module 0x00020f70..0x00028a58: frame overlay (menus, pause screen, results), the 3D view of
+ * one viewport, bitmap-font text, touch buttons, minimap. Functional translation of the iOS
+ * armv7 build (see docs/TRANSLATION.md).
  *
  * Calling conventions seen in this range: the game's internal draw helpers use VFP registers
  * for float arguments (fn_00023808 takes x/y/scale in s0..s3), while fn_0000526c / fn_00005354
@@ -9,7 +10,32 @@
  *   fn_0000526c(tex, x, y, w, h, z, u, v, du, dv, rot, cx, cy, flags)
  *   fn_00005354(tex, x, y, w, h, z, flags)          -- full-texture quad (u,v = 0, du,dv = 1)
  *   fn_00004fb4(r, g, b, a)                          -- glColor4f(x / 255)
- * Bitmap font (tex 0x97, 10x10 glyph grid): fn_00023808 below. */
+ * Bitmap font (tex 0x97, 10x10 glyph grid): fn_00023808 below.
+ *
+ * Shared state used all over this file:
+ *   0x3fa24   menu screen: 4 / 5 title screens, 10 main menu, 0xb number of players, 0xc
+ *             settings, 0x14 car, 0x15 car colour, 0x17 character, 0x18 name, 0x19 transmission,
+ *             0x1e track select
+ *   0x3faa8   selected row / prop; 0x3ec00 number of props, 0x474f4 their models, 0x3ebdc scale
+ *   0x472a0 / 0x47520   title and subtitle of the menu screen (0x20 bytes each)
+ *   0x3f99c   model shown beside the title (-1 none, 0x78 the game's logo)
+ *   0x3fa08   player who is choosing; 0x47544 + n * 24 the choices of player / car n: +0 car
+ *             model, +4 colour, +0xc police car, +0x14 name
+ *   0x3fa30   blink counter 0..255 (above 0x80 = "on" half)
+ *   0x3f8d0   menu idle timer: the button hints appear from 300 on
+ *   0x3f8c4   trial version of the game
+ *   0x3f9dc   game mode; ids: 0x3f9d8 championship, 0x3ebe8 single race, 0x3ebe0 capture the
+ *             flag, 0x3ebe4 hot pursuit, 0x3ebec time trial
+ *   0x3e9b0   players (= views on screen), 0x3e9ac participants, 0x3e9c8 cars
+ *   0x3f9b0   car that carries the flag (-1 none), 0x47244 position of the flag
+ *   0x3fab8   menu scene (no race world), 0x3fab4 race views on screen, 0x3fabc track select or
+ *             results, 0x3fac4 final results, 0x3f98c replay, 0x3f928 & 1 attract race,
+ *             0x3f90c & 1 the player can pick the track (single race)
+ *   0x3ea00, 0x3e9f4, 0x3ea0c, 0x3ea18   darkness, fog, rain and snow levels (0..10)
+ *   0x40368 / 0x40374   virtual screen size, 0x4036c / 0x40378 half of it
+ *   0x5c160 + v * 0x80  camera of view v: +0x3a0 up, +0x3ac pitch, yaw, roll, +0x3b8 look-at,
+ *             +0x3c4 eye, +0x3d0 previous eye, +0x3fc / +0x400 sun on screen, +0x408 mode,
+ *             +0x410 followed car, +0x418 field of view */
 #include "ios.h"
 #include "controls.h"
 #include "opt_menu.h"
@@ -36,7 +62,8 @@ static __attribute__((noinline)) void m20_title(char *dst, const char *a, const 
         snprintf(dst, 0x20, "%s", a);
 }
 
-/* Touch-arrow pulse: scale factor and alpha derived from the press timers 0x3fa98..0x3faa4. */
+/* Menu arrow pulse: scale factor and alpha from the press timers 0x3fa98 (left), 0x3fa9c
+ * (right), 0x3faa0 (up), 0x3faa4 (down). */
 #define M20_K(v) ((v) / 5.0f + 0.8f)
 #define M20_INV(v) ((int)(255.0f / (v)))
 
@@ -60,9 +87,9 @@ static void m20_arrow(float cx, float cy, float w, float h, float v0, float dv, 
     (void)cx; (void)cy; (void)w; (void)h; (void)v0; (void)dv; (void)rot; (void)px; (void)py;
 }
 
-/* 0x00020f70 -- in-game frame overlay: replay / split-screen HUD, the title-screen and garage
- * menus (modes 4/5/10/11/12/0x14/0x15/0x17/0x18/0x19), the pause screen (the frame is grabbed
- * into texture 0x99 on pause and drawn darkened under "Game paused") (guess: Hud_DrawOverlay). */
+/* 0x00020f70 -- draws one whole frame: the race views with their HUD, or the menu scene with
+ * the texts of the current screen, or the pause screen (the first paused frame is grabbed into
+ * texture 0x99, then drawn darkened under the question). */
 static void m20_overlay(void);
 void fn_00020f70(void)
 {
@@ -76,6 +103,8 @@ static void m20_overlay(void)
 {
     int paused, mode, cur, fa30;
 
+    /* While paused, the first frame is still drawn normally so that it can be grabbed at
+     * after_menus (0x3f884 = grabbed); the next ones only show the grab. */
     if ((fn_00004540() & 0xff) == 0 && !(G_U8(0x3f9e0) & 1)) {
         paused = 0;
     } else {
@@ -85,7 +114,7 @@ static void m20_overlay(void)
     }
 
     if (G_U8(0x47250)) {
-        /* full-screen splash (tex 0xa9) */
+        /* help page (tex 0xa9) */
         fn_00004254(1);
         fn_00004fb4(0xff, 0xff, 0xff, 0xff);
         fn_00004f24();
@@ -103,7 +132,8 @@ static void m20_overlay(void)
     }
 
     if (G_U8(0x3fab4)) {
-        /* split-screen race: one 3D view + HUD per player (0x3e9b0 players) */
+        /* race: one 3D view + HUD per player (0x3e9b0 players; three players still get four
+         * views) */
         int n = G_S32(0x3e9b0);
         int t;
 
@@ -124,6 +154,7 @@ static void m20_overlay(void)
                 }
             }
         }
+        /* full-screen 2D again, for what all views share: map and countdown */
         fn_00005068(1);
         fn_00004f24();
         fn_00004e68(0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f);
@@ -139,18 +170,20 @@ static void m20_overlay(void)
         else
             fn_00028058(1, 320, 220, n > 1 ? 5 : 7, -1);
 
-        /* start countdown (race timer 0x3f8e4 from 201 to 399) */
+        /* start countdown (race frame counter 0x3f8e4 from 201 to 399, a digit every 50) */
         t = G_S32(0x3f8e4);
         if ((unsigned)(t - 201) <= 198) {
             float f8;
             int a;
 
+            /* start sound, once */
             if (!(G_U8(0x3f928) & 1) && !(G_U8(0x3f92c) & 1) && t >= 241) {
                 G_U8(0x3f92c) = 1;
                 fn_0003613c(G_S32(0x3ebbc), 15000, 15000);
                 fn_000360bc(G_S32(0x3ebbc));
                 t = G_S32(0x3f8e4);
             }
+            /* each digit grows and fades out; the last one is "GO!" */
             f8 = (float)((t % 50) * 2);
             a = (int)(f8 * -2.4f + 255.0f);
             if (t < 350) {
@@ -170,6 +203,7 @@ static void m20_overlay(void)
                 fn_00023808(M20_TXT, 320.0f, 240.0f, s, s, 0xff, 0xff, 0, a, 0x14);
             }
         }
+        /* blinking R during a replay */
         if (G_U8(0x3f98c) && G_S32(0x3fa30) >= 0x81 && G_S32(0x3f8c8) == 0) {
             snprintf(M20_TXT, 0x100, "R");
             fn_00023808(M20_TXT, 32.0f, 32.0f, 2.0f, 2.0f, 0xff, 0xff, 0, 0xff, 4);
@@ -180,7 +214,7 @@ static void m20_overlay(void)
     if (!G_U8(0x3fab8))
         goto after_menus;
 
-    /* single view (title screen / garage / race) */
+    /* menu scene: car 0 stands in it as the showroom car */
     fn_00004254(0);
     fn_00023fb0(0);
     {
@@ -194,7 +228,8 @@ static void m20_overlay(void)
     if (G_U8(0x3fabc) && !(G_U8(0x3f928) & 1)) {
         float f, nf;
 
-        /* track-record line: "<title>" / "- <name> -" for the record kind 0x3eb3c */
+        /* what the championship has just unlocked: kind 0x3eb3c (0 track, 1 car, 2 character)
+         * and its index 0x3eb40 */
         if (G_S32(0x3fac4) != 0 && G_S32(0x3eb3c) >= 0 && G_S32(0x3fa30) >= 0x81) {
             char tmp[256];
             int m = G_S32(0x3eb3c), i = G_S32(0x3eb40);
@@ -215,7 +250,8 @@ static void m20_overlay(void)
         }
 
         if (G_U8(0x3f90c) & 1) {
-            /* title screen: four touch arrows around the screen centre */
+            /* single race track select: arrows for track (left / right) and weather (up /
+             * down) */
             int big = G_U8(0x42804) != 0;
             float A = big ? 74.0f : 64.0f, B = big ? 64.0f : 70.0f;
             float wc = (float)G_S32(0x4036c);
@@ -241,7 +277,8 @@ static void m20_overlay(void)
             fn_00023ad0(2, 7, M20_STR(0x47cf4));
             fn_00023ad0(3, 8, M20_STR(0x47cfc));
         } else {
-            /* race standings box */
+            /* results: the ranking table, one coloured bar per car with name and points
+             * (+0xa0), in the order of 0x47060 */
             uint32_t c = G_U32(0x3eb7c);
             int cur0 = G_S32(0x3f9dc);
             int n = G_S32(0x3e9c8), i;
@@ -251,6 +288,8 @@ static void m20_overlay(void)
             fn_00004fb4(c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, c >> 24);
             fn_0000526c(0x9a, 459.0f, 134.0f, 146.0f, 4.0f, 0.95f, 0.05f, 0.0f, 1.0f, 1.0f, 0.0f,
                         0.0f, 0.0f, 4);
+            /* all cars count in single race and championship, only the participants in the
+             * others */
             if (!(cur0 == G_S32(0x3ebe8) || cur0 == G_S32(0x3f9d8)))
                 n = 0;
             if (cur0 == G_S32(0x3ebe0) || cur0 == G_S32(0x3ebec) || cur0 == G_S32(0x3ebe4))
@@ -273,6 +312,7 @@ static void m20_overlay(void)
                             0xff, 4);
                 v = AT_S32(car, 0xa0);
                 snprintf(M20_TXT, 0x100, "%d", v);
+                /* keep the points right-aligned */
                 x = v > 9 ? 0x225 : 0x235;
                 if (v > 99)
                     x -= 16;
@@ -281,13 +321,15 @@ static void m20_overlay(void)
                 fn_00023808(M20_TXT, (float)x, (float)(dy + 142), 1.0f, 1.0f, 0xff, 0xff, 0xff,
                             0xff, 4);
             }
+            /* "Continue" once the loading is done; "View Replay" unless 0x3f9e4 is set */
             if (G_U8(0x3f900) & 1)
                 fn_00023ad0(3, 8, M20_STR(0x47d00));
             if (G_U8(0x3f890) & 1)
                 fn_00023ad0(2, 7, M20_STR(0x47e4c));
         }
 
-        /* animated track preview on the minimap: waypoint cursor 0x5c170 cycles 1..0x3f948 */
+        /* turning map of the track, unless it is locked: a red trail runs along it (cursor
+         * 0x5c170, 1..0x3f948) */
         f = G_F32(0x5c170) + 1.5f;
         G_F32(0x5c170) = f;
         nf = (float)G_S32(0x3f948);
@@ -313,8 +355,9 @@ static void m20_overlay(void)
         fn_00023808(M20_TXT, 64.0f, 70.0f, 0.8f, 0.8f, 0xff, 0xff, 0xff, 0xff, 4);
         if ((G_U8(0x3f90c) & 1) && ((const int32_t *)G(0x481f4))[G_S32(0x3f8b0)] == 0 &&
             fa30 >= 0x81)
-            m20_red_text(M20_STR(0x47d78), 230.0f); /* locked */
+            m20_red_text(M20_STR(0x47d78), 230.0f); /* "Locked!" */
     }
+    /* start screen */
     if (mode == 5) {
         fn_00004fb4(0xff, 0xff, 0xff, 0xff);
         if (G_S32(0x3f8c4) != 0) {
@@ -324,6 +367,8 @@ static void m20_overlay(void)
             fn_00023ad0(3, 8, M20_STR(0x47d00));
         }
     }
+    /* "Locked!" for a character (0x3f9f8) or car (0x3fa00) not won yet. Car 10 cannot be used
+     * in hot pursuit. */
     if (mode == 0x17) {
         if (((const int32_t *)G(0x481c8))[G_S32(0x3f9f8)] == 0 && fa30 >= 0x81)
             m20_red_text(M20_STR(0x47d78), 230.0f);
@@ -347,7 +392,7 @@ static void m20_overlay(void)
 
     if ((unsigned)(mode - 10) < 2 || mode == 0x14 || mode == 0x17 || mode == 0xc ||
         mode == 0x19) {
-        /* car / track selection: left/right arrows at the bottom */
+        /* screens with a row of props: left / right arrows and the button hints */
         int wi = G_S32(0x4036c), hi = G_S32(0x40378);
         float k;
 
@@ -360,6 +405,7 @@ static void m20_overlay(void)
         m20_arrow((float)(wi + 192), (float)(hi - 8), 70.0f * k, 64.0f * k, 0.0f, 0.366f, 90.0f,
                   (float)(wi + 192), (float)(hi - 8));
         fn_00004fb4(0xff, 0xff, 0xff, 0xff);
+        /* hot pursuit: up / down swaps chaser and target */
         if (mode == 0x14 && cur == G_S32(0x3ebe4)) {
             /* up/down arrows (the original pairs the alpha of one timer with the scale of the
              * other) */
@@ -381,7 +427,8 @@ static void m20_overlay(void)
         if (mode != 10) {
             fn_0002877c();
             if (mode == 0x14) {
-                /* car stats: name, then 3 bars (red -> yellow) from the table at 0x3ea28 */
+                /* car stats: name, then a bar for speed, grip and handling (red -> yellow) from
+                 * the table at 0x3ea28 (3 floats per car, around 1.0) */
                 int sel = G_S32(0x3fa00);
                 int j, y, r, g;
 
@@ -402,6 +449,8 @@ static void m20_overlay(void)
                         snprintf(M20_TXT, 0x100, "%s", M20_STR(0x47e18));
                         fn_00023808(M20_TXT, 222.0f, (float)y, 0.5f, 0.8f, 0xff, 0xff, 0xff, 0xff,
                                     4);
+                        /* a nitro icon beside the speed bar: time trial for cars 4, 8 and 9
+                         * (mask 0x310), hot pursuit for the police car */
                         if ((cur == G_S32(0x3ebec) && (unsigned)s0 <= 9 &&
                              ((1u << s0) & 0x310u)) ||
                             (cur == G_S32(0x3ebe4) &&
@@ -422,10 +471,12 @@ static void m20_overlay(void)
                 }
                 mode = G_S32(0x3fa24);
             }
+            /* trial version: one player only */
             if (mode == 0xb && G_S32(0x3f8c4) != 0 && G_S32(0x3fa30) >= 0x81 &&
                 G_S32(0x3faa8) >= 1)
                 m20_red_text(M20_STR(0x47d78), 230.0f);
         }
+        /* trial version: no championship, capture the flag or hot pursuit (mask 0xd) */
         if (mode == 10 && G_S32(0x3f8c4) != 0 && G_S32(0x3fa30) >= 0x81 &&
             (unsigned)G_S32(0x3faa8) <= 3 && ((1u << G_S32(0x3faa8)) & 0xdu))
             m20_red_text(M20_STR(0x47d78), 230.0f);
@@ -439,6 +490,7 @@ static void m20_overlay(void)
         for (sl = 0, y = 165;; y += 14) {
             uint8_t col[4];
 
+            /* wrap to 1..125; the swatch at y = 221 is the chosen one */
             v = (sl - G_S32(0x3fa04)) % 125;
             if (v < 1)
                 v += 125;
@@ -490,6 +542,7 @@ static void m20_overlay(void)
         float A, B, k, cx0;
         int wi;
 
+        /* letter under the cursor: 0x3f9ec position, 0x3f9f0 character - 0x20 */
         name[G_S32(0x3f9ec)] = (char)(G_S32(0x3f9f0) + 0x20);
         m20_set_txt(name);
         fn_00023808(M20_TXT, 320.0f, 330.0f, 6.0f, 6.0f, 200, 200, 0xff, 50, 0x34);
@@ -499,6 +552,7 @@ static void m20_overlay(void)
 
             if (i == G_S32(0x3f9ec)) {
                 int c = (signed char)((char *)G(0x47544) + G_S32(0x3fa08) * 24 + 0x14)[i];
+                /* neighbours first, the chosen letter near the end so that it is on top */
                 static const int order[5] = {-2, -1, 0, 2, 1};
                 int o;
 
@@ -507,6 +561,7 @@ static void m20_overlay(void)
                     int ad = (int)fabsf((float)d);
                     int ch = c + d;
 
+                    /* wrap around within ' '..'Z'; '%' is shown as a space */
                     if (ch > 90)
                         ch -= 59;
                     if (ch < 32)
@@ -562,6 +617,7 @@ static void m20_overlay(void)
     }
 
 menus_end:
+    /* common to all screens: song title, fade / DEMO caption, touch buttons */
     fn_00027b44();
     fn_00023eac();
     fn_00023bd4();
@@ -589,7 +645,7 @@ after_menus:
 
 pause_screen:
     fn_00004fb4(0xff, 0xff, 0xff, 0xff);
-    /* texture-table entry of tex 0x99 (0x20 bytes each) <- grabbed-frame texture record */
+    /* make tex 0x99 (0x20-byte texture-table entry) the grabbed frame */
     memcpy((uint8_t *)G(0x4060c) + 0x99 * 0x20, G(0x44660), 0x20);
     fn_00004fb4(0xff, 0xff, 0xff, 0xff);
     fn_00005068(1);
@@ -601,6 +657,8 @@ pause_screen:
     fn_00005354(0x99, 0.0f, 0.0f, (float)G_S32(0x40368), (float)G_S32(0x40374), 0.95f, 2);
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
+    /* darkened, with "Abort Game?" or, in a replay, "Quit Replay?". 0x3f810: paused by the
+     * system instead, which can only be continued. 310 keeps the button hints visible. */
     if (G_U8(0x3f9e0) & 1) {
         G_S32(0x3f8d0) = 310;
         fn_00004fb4(0, 0, 0, 150);
@@ -624,9 +682,9 @@ done:
     fn_000045a0();
 }
 
-/* 0x00023808 -- draws a string with the bitmap font, with a 2-sample black shadow (guess:
- * Font_DrawString). flags: 0x10 = centre horizontally, 0x20 = centre vertically; the whole
- * flags word is also passed on to the sprite call (4 = virtual-screen scaling). */
+/* 0x00023808 -- draws a string with the bitmap font, with a 2-sample black shadow. Glyphs are
+ * 16 x 16 times the scale (sx, sy). flags: 0x10 = centre horizontally, 0x20 = centre vertically;
+ * the whole flags word is also passed on to the sprite call (4 = virtual-screen scaling). */
 void fn_00023808(const char *s, float x, float y, float sx, float sy, int r, int g, int b, int a,
                  int flags)
 {
@@ -659,6 +717,7 @@ void fn_00023808(const char *s, float x, float y, float sx, float sy, int r, int
         float h = ch, u, v, yb;
 
         glColor4f(0.0f, 0.0f, 0.0f, af);
+        /* the font has 0x20..0x60; lower-case letters reuse the capitals, smaller */
         idx = c - 0x20;
         if (idx > 0x40)
             idx = c - 0x40;
@@ -680,8 +739,8 @@ void fn_00023808(const char *s, float x, float y, float sx, float sy, int r, int
     } while (c != 0);
 }
 
-/* 0x00023ad0 -- menu row: icon `icon` of the 11-icon strip (tex 0xaa) plus a label, row `row`
- * below the menu origin (guess: Menu_DrawIconRow). Hidden until the menu timer reaches 300. */
+/* 0x00023ad0 -- button hint: icon `icon` of the 11-icon strip (tex 0xaa) plus a label, row
+ * `row` below the menu origin. Hidden until the menu timer reaches 300. */
 void fn_00023ad0(int row, int icon, const char *text)
 {
     int base;
@@ -695,8 +754,10 @@ void fn_00023ad0(int row, int icon, const char *text)
     fn_00023808(M20_TXT, 75.0f, (float)(base - 152), 0.8f, 0.8f, 0xff, 0xff, 0xff, 0xff, 4);
 }
 
-/* 0x00023bd4 -- draws the 20 on-screen touch buttons (table at 0x40388, 0x20 bytes each)
- * (guess: Buttons_Draw). Button 12 is the one with the pulsing highlight (counter 0x3fad0). */
+/* 0x00023bd4 -- draws the on-screen touch buttons (20 at 0x40388, 0x20 bytes each: x, y, r,
+ * touch offset +0xc/+0x10, held +0x14, pressed +0x15, active +0x16, draw +0x18, icon +0x1c). The
+ * 3DS port never sets +0x18, so nothing is drawn there. Button 12 is the steering slider, which
+ * fades out (counter 0x3fad0) after its last use. */
 void fn_00023bd4(void)
 {
     uint8_t *tab = (uint8_t *)G(0x40388);
@@ -724,6 +785,7 @@ void fn_00023bd4(void)
                         (float)((double)r * 2.4));
             continue;
         }
+        /* slider: its area, then the knob under the finger */
         {
             int v = G_S32(0x3fad0);
             float px, py, off;
@@ -748,8 +810,7 @@ void fn_00023bd4(void)
     }
 }
 
-/* 0x00023e20 -- draws icon `icon` of the 11-icon strip (tex 0xaa) centred on (x + 2, y)
- * (guess: Button_DrawIcon). */
+/* 0x00023e20 -- draws icon `icon` of the 11-icon strip (tex 0xaa) centred on (x + 2, y). */
 void fn_00023e20(int x, int y, int icon, float size)
 {
     float half = size * 0.5f;
@@ -758,8 +819,8 @@ void fn_00023e20(int x, int y, int icon, float size)
                 (float)icon * 0.0909f, 0.0f, 0.0909f, 1.0f, 0.0f, 0.0f, 0.0f, 0);
 }
 
-/* 0x00023eac -- full-screen black fade (alpha 0x3f8f0) and the blinking "DEMO" caption
- * (guess: Overlay_DrawFadeAndDemo). */
+/* 0x00023eac -- full-screen black fade (alpha 0x3f8f0) and, in the trial version's menus, the
+ * blinking "DEMO" caption. */
 void fn_00023eac(void)
 {
     if (G_S32(0x3f8f0) >= 1) {
@@ -775,6 +836,7 @@ void fn_00023eac(void)
 
 #define M20_DEG 0.0174533f
 #define M20_RAD2DEG 57.2958f
+/* Pointer as the int the 32-bit helpers take. */
 #define M20_P(p) ((int)(uintptr_t)(p))
 
 /* track tile byte from the 20-wide grid at `base` (0x44000 heights, 0x44800 tile types), row
@@ -792,7 +854,7 @@ static int m20_tile(uint32_t base, int row, int col)
     return G_U8(base + row * 20 + col);
 }
 
-/* showcase model (0x3f99c) for the selected track 0x3f9dc */
+/* title model (0x3f99c) for the game mode: cup, traffic light, siren, flag or clock */
 static void m20_track_icon(void)
 {
     int cur = G_S32(0x3f9dc);
@@ -822,9 +884,9 @@ static void m20_draw_sprite(uint8_t *m, uint8_t *e)
     fn_00038a98(0x7f, -1, -1, 0, 0, 2);
 }
 
-/* 0x00023fb0 -- renders the 3D view of viewport `v` (record 0x5c160 + v * 0x80): camera
- * placement for the camera modes, sky / ground / sun, track, cars, effects and the race HUD
- * (guess: View_Render3D). */
+/* 0x00023fb0 -- renders the 3D view of viewport `v` (camera record 0x5c160 + v * 0x80): aims
+ * the camera, then draws sky, sun, track, cars, effects and weather, or in the menus the props of
+ * the screen. fn_0002c2d8 has already placed the eye. */
 void fn_00023fb0(int v)
 {
     uint8_t *vp = (uint8_t *)G(0x5c160) + v * 0x80;
@@ -833,10 +895,13 @@ void fn_00023fb0(int v)
     int wide, dist, sx_off, r, g, b, a, sky3d;
     float wf, tilt, skyh, scr0[2], scr1[2], p[3], q[3], dir[3], hz[3], rot[3];
 
+    /* no water glints yet; wide: heavy rain, the wet road reflects the cars (at most 2
+     * views) */
     G_S32(0x3f944) = 0;
     wide = G_F32(0x3ea0c) > 5.0f && G_S32(0x3e9b0) <= 2;
 
-    /* projection */
+    /* projection: short range in the menus; half-height views of two players need a smaller
+     * angle. 0x3e9c4 is the far distance. */
     if (G_U8(0x3fab8)) {
         fn_00037c78((float *)G(0x42878), AT_F32(vp, 0x418),
                     (float)G_S32(0x40368) / (float)G_S32(0x40374), 10.0f, 1000.0f);
@@ -857,7 +922,7 @@ void fn_00023fb0(int v)
         AT_F32(vp, 0x3bc) = AT_F32(car, 0x2c0) + (float)(int)((unsigned)(dist * 2) / 3u);
         AT_F32(vp, 0x3c0) = AT_F32(car, 0x2c4);
     } else if (AT_S32(vp, 0x408) == 8) {
-        /* orbit camera: angle vp+0x3f4 */
+        /* rear view: look at a point behind the car */
         uint8_t *car = (uint8_t *)G(0x48ae0) + tcar * 0x678;
         float an = AT_F32(vp, 0x3f4) * M20_DEG;
         float c = cosf(an), s = sinf(an);
@@ -866,7 +931,7 @@ void fn_00023fb0(int v)
         AT_F32(vp, 0x3bc) = AT_F32(car, 0x2c0) + (float)dist;
         AT_F32(vp, 0x3c0) = AT_F32(car, 0x2c4) - c * 250.0f;
     } else if (AT_S32(vp, 0x408) == 0xc) {
-        /* look ahead of the car, smoothed height */
+        /* in-car: look ahead of the car, with smoothed height */
         uint8_t *car = (uint8_t *)G(0x48ae0) + AT_S32(vp, 0x410) * 0x678;
         float an = AT_F32(car, 0x244) * M20_DEG;
         float c = cosf(an), s = sinf(an);
@@ -943,8 +1008,8 @@ void fn_00023fb0(int v)
     G_F32(0x48288) = scr0[1] + 10.0f; /* horizon line y */
     wf = (float)G_S32(0x4036c);
 
-    /* sky colour 0x3eb90 (darker with rain 0x3ea00 / fog 0x3e9f4 / storm 0x3ea0c); the 2D title
-     * screens and storm flashes use the clear colour 0x3eb7c */
+    /* sky colour 0x3eb90: darker with night (0x3ea00), fog (0x3e9f4) or rain (0x3ea0c); the
+     * menus and lightning flashes use the white 0x3eb7c */
     sky3d = G_U8(0x3fab8);
     {
         int flash = sky3d != 0;
@@ -1035,7 +1100,7 @@ void fn_00023fb0(int v)
                             (float)G_S32(0x40374) * 1.5f - G_F32(0x48288) + 2.0f, 0.95f, 0.0f, 0.0f,
                             1.0f, 1.0f, -tilt, (float)G_S32(0x4036c), (float)G_S32(0x40378), 2);
         }
-        /* sun (tex 0xa1) */
+        /* sun (tex 0xa1), dimmer and redder towards night */
         if (G_F32(0x3ea00) > 1.0f) {
             float f = G_F32(0x3ea00);
 
@@ -1050,7 +1115,8 @@ void fn_00023fb0(int v)
                     64.0f, 0.95f, 0.0f, 0.0f, 1.0f, 1.0f, -tilt, (float)AT_S32(vp, 0x3fc),
                     (float)AT_S32(vp, 0x400), 0);
     } else {
-        /* 2D menus: plain background */
+        /* menus: plain background (near white on title screen 4, else black) and the title
+         * line */
         int m;
 
         if (G_S32(0x3fa24) == 4)
@@ -1067,7 +1133,8 @@ void fn_00023fb0(int v)
     }
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     fn_000042b0(1, 0x201, 1);
-        /* back to the 3D camera, viewport rectangle (0x5c160 + v * 4: x 0x28, y 0x38, w 0x48, h 0x58) */
+    /* back to the 3D camera, viewport rectangle (0x5c160 + v * 4: x 0x28, y 0x38, w 0x48,
+     * h 0x58) */
     fn_00004f44(M20_P(vp + 0x3c4), M20_P(vp + 0x3b8), AT_F32(vp, 0x3a0), AT_F32(vp, 0x3a4),
                 AT_F32(vp, 0x3a8));
     fn_00037148(G(0x4279c), (uint8_t *)G(0x46fa0) + v * 0x30);
@@ -1085,8 +1152,9 @@ void fn_00023fb0(int v)
         fn_00004fb4(c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, c >> 24);
     }
 
-    /* light: position 0x4829c, direction 0x482a8, diffuse 0x3eb6c, ambient `amb`, specular-ish
-     * 0x3eb98; darker with storm (0x3ea0c) or rain (0x3ea00) */
+    /* light: position 0x4829c, direction 0x482a8, diffuse 0x3eb6c, ambient `amb`; darker with
+     * rain (0x3ea0c) or at night (0x3ea00), when it also comes more from above. 0x3eb98 is the fog
+     * colour, derived from the sky colour. */
     {
         float *lpos = (float *)G(0x4829c);
         float *ldir = (float *)G(0x482a8);
@@ -1175,10 +1243,12 @@ void fn_00023fb0(int v)
         glEnable(GL_LIGHTING);
     }
 
+    /* limit of track objects drawn per frame, lower with more views */
     G_S32(0x3f934) = G_S32(0x3e9c0) * -3 + 0x23;
 
-    /* track, in four layers; detail level from the followed car's speed (0x254) and the camera
-     * height */
+    /* track, in four passes: ground, walls, objects, effects. The faster the followed car
+     * (0x254) and the higher the camera, the more tiles around it are drawn. fn_00038a78 / 88 set
+     * the texture state. */
     {
         uint8_t *me = (uint8_t *)G(0x48ae0) + tcar * 0x678;
         float lod = (float)((double)AT_F32(me, 0x254) / 22.0 +
@@ -1209,8 +1279,8 @@ void fn_00023fb0(int v)
         }
     }
 
-    /* depth-sort the cars for this viewport: order list 0x46ea0 + v * 64 (far to near by
-     * |x| + |z| in view space) */
+    /* sort the cars for this viewport: order list 0x46ea0 + v * 64, nearest first by |x| + |z|
+     * in view space. A car seen from inside counts as the nearest. */
     if (G_S32(0x3e9c8) > 0) {
         float cv[37][3];
         int32_t *order = (int32_t *)((uint8_t *)G(0x46ea0) + v * 64);
@@ -1245,19 +1315,22 @@ void fn_00023fb0(int v)
         int32_t *order = (int32_t *)((uint8_t *)G(0x46ea0) + v * 64);
         int i, k;
 
-        /* checkpoint / finish banners (0x47f98, 0xac bytes each, G_S32(0x3f97c) of them) */
+        /* trains crossing the track (0x47f98, 0xac bytes each, G_S32(0x3f97c) of them; fields
+         * in tick.c tick_race_scenery): only active ones near a player */
         for (k = 0; k < G_S32(0x3f97c); k++) {
             uint8_t *e = (uint8_t *)G(0x47f98) + k * 0xac;
             int row, col, sl, j;
 
             if (AT_S32(e, 0x24) != 1 || AT_S32(e, 0x20) == 0)
                 continue;
+            /* height of the road they cross; on a bridge tile that of the next cell */
             row = (int)((AT_F32(e, 0x10) + 406.0f) / 812.0f);
             col = (int)((AT_F32(e, 0x18) + 406.0f) / 812.0f);
             if ((unsigned)(m20_tile(0x44800, row, col) - 7) <= 1)
                 row++;
             AT_F32(e, 0x14) = (float)(int)(float)m20_tile(0x44000, row, col) * 100.0f;
             sl = (int)AT_F32(e, 0x10);
+            /* first wagon white, the others in their own colours, each behind the last */
             for (j = 0; j < AT_S32(e, 0x28); j++) {
                 int slot;
                 float *m;
@@ -1289,8 +1362,9 @@ void fn_00023fb0(int v)
             }
         }
 
-        /* blinking marker over the selected car (only reached with 0x3f9b0 == -1, so it uses
-         * the record just before car 0, as the original does) */
+        /* Capture the flag: the flag lying on the road while nobody carries it, blinking.
+         * 0x3f9b0 is -1 here, so `car` is the record just before car 0, as in the original; its
+         * values only shape the swing. */
         if (G_S32(0x3f9dc) == G_S32(0x3ebe0) && G_S32(0x3f9b0) == -1 && !G_U8(0x3fab8)) {
             uint32_t c = G_S32(0x5c16c) % 128 >= 0x41 ? G_U32(0x3eb7c) : G_U32(0x3eb80);
             uint8_t *car = (uint8_t *)G(0x48ae0) + G_S32(0x3f9b0) * 0x678;
@@ -1319,8 +1393,9 @@ void fn_00023fb0(int v)
             fn_00038a98(0x7b, -1, -1, 0, 0, 0);
         }
 
-        /* heavy storm: first pass of the cars (fading with distance 0x3c), hidden when the
-         * camera is under the car's bridge / tunnel tile (state 0x64 == 7 / 8) */
+        /* Heavy rain: reflections of the cars in the wet road, stronger with the rain and
+         * weaker with wheels off the road (0x3c). Skipped for a car under a bridge (0x6c) that is
+         * seen from above it. */
         if (wide) {
             fn_000042b0(0, 0x201, 1);
             G_S32(0x3f938) = 0;
@@ -1336,6 +1411,7 @@ void fn_00023fb0(int v)
                     alpha = 0.0f;
                 else if (alpha > 1.0f)
                     alpha = 1.0f;
+                /* height of the upper road at a bridge crossing (tile types 7 and 8) */
                 if (st == 8)
                     hgt = (int)((float)m20_tile(0x44000, AT_S32(car, 0x44) + 1, AT_S32(car, 0x48)) *
                                 100.0f);
@@ -1352,8 +1428,9 @@ void fn_00023fb0(int v)
         G_S32(0x3f938) = 0;
         G_S32(0x3f940) = 7;
 
-        /* rain: track reflections and car shadows on the wet road for cars near the followed
-         * car (by race position 0x84, wrapping at G_S32(0x3f948)) */
+        /* Night: lamp light on the road, then the headlight beams (model 0x80) of the cars less
+         * than 4 racing-line points (0x84, wrapping at G_S32(0x3f948)) from the followed car.
+         * 0x100 adds a larger, bluish beam. */
         if (G_F32(0x3ea00) > 1.0f) {
             uint8_t *me = (uint8_t *)G(0x48ae0) + tcar * 0x678;
 
@@ -1409,13 +1486,16 @@ void fn_00023fb0(int v)
             fn_00038a78(1);
             fn_00038a88(1);
         }
+        /* camera-facing sprites from here on: no lighting, no depth writes */
         fn_000042b0(1, 0x201, 0);
         glDisable(GL_LIGHTING);
         G_U8(0x42760) = 'Y';
         G_U8(0x42764) = 'X';
         G_U8(0x42768) = 'Z';
 
-        /* particles (smoke / dust): 0x22 records of 0x48 bytes at 0x5c160 + 0x5a0 */
+        /* particles (smoke / splashes): 35 records of 0x48 bytes at 0x5c160 + 0x5a0: position,
+         * +0x5c0 roll, +0x5c4 scale, +0x5d0 age (-1 = free), +0x5d8 texture, +0x5e0 rgba, +0x5e4
+         * alpha */
         {
             uint8_t *m = (uint8_t *)fn_00038818(0x7e);
             int off;
@@ -1447,7 +1527,8 @@ void fn_00023fb0(int v)
         G_U8(0x42768) = 'X';
         fn_000042b0(1, 0x201, 0);
 
-        /* storm: rain sheets in front of the camera (records 0..5 at 0x5c160 + 0x1f0) */
+        /* rain: 6 large sheets of drops at random places in front of the camera, one behind the
+         * other (records 0..5 at 0x5c160 + 0x1f0). They tilt with the camera speed k. */
         if (G_F32(0x3ea0c) >= 1.0f) {
             float mtx[12], d[3], fwd[3], k, an;
             int lim;
@@ -1464,7 +1545,7 @@ void fn_00023fb0(int v)
             fwd[0] = sinf(an);
             fwd[1] = 0.0f;
             fwd[2] = cosf(an);
-            k = fmaxf(0.0f, fminf(5.0f, fn_00037e80(d, fwd))); /* camera speed */
+            k = fmaxf(0.0f, fminf(5.0f, fn_00037e80(d, fwd))); /* forward camera speed */
             for (i = 0; i <= (G_U8(0x5c160) ? 5 : 0); i++) {
                 uint8_t *e = (uint8_t *)G(0x5c160) + i * 0x48;
                 float t = (float)i / (G_U8(0x5c160) ? 5.0f : 0.0f);
@@ -1472,6 +1553,7 @@ void fn_00023fb0(int v)
                 float dist = t * range + k + 20.0f;
                 int al;
 
+                /* random place at distance `dist`, in camera space, then to the world */
                 AT_S32(e, 0x220) = 0;
                 p[0] = (float)fn_00004400((int)(dist * 4.0f)) - (dist + dist);
                 p[1] = (float)fn_00004400((int)(dist * 0.125f)) + dist * -0.25f;
@@ -1490,6 +1572,7 @@ void fn_00023fb0(int v)
                 AT_U8(e, 0x231) = 0xff;
                 AT_U8(e, 0x232) = 0xff;
                 AT_F32(e, 0x224) = 100.0f;
+                /* far sheets are denser */
                 al = (int)(((double)t + 0.2) * 240.0 * (double)(G_F32(0x3ea0c) + -5.0f) / 10.0 +
                            20.0);
                 if (al > 0xff)
@@ -1504,6 +1587,7 @@ void fn_00023fb0(int v)
             {
                 uint8_t *m = (uint8_t *)fn_00038818(0x7f);
 
+                /* far to near */
                 for (lim = G_U8(0x5c160) ? 5 : 0; lim >= 0; lim--)
                     m20_draw_sprite(m, (uint8_t *)G(0x5c160) + lim * 0x48 + 0x1f0);
             }
@@ -1513,8 +1597,8 @@ void fn_00023fb0(int v)
             G_U8(0x42768) = 'X';
         }
 
-        /* snow: this viewport's share of the flake records, respawned around the camera when
-         * they hit the ground, leave the depth range or go off screen */
+        /* snow: 5 flake sprites shared between the viewports (this one owns lo..hi), respawned
+         * around the camera when they hit the ground, leave the depth range or go off screen */
         if (G_F32(0x3ea18) >= 1.0f) {
             float mtx[12], d[3], fwd[3], k, an;
             int n0, hi, lo, cnt, j;
@@ -1594,6 +1678,7 @@ void fn_00023fb0(int v)
                             respawn = 1;
                     }
                 }
+                /* new place in front of the camera, further ahead when it moves fast */
                 if (respawn) {
                     float dist = (float)j / (float)cnt * (k + k + 500.0f) + 25.0f, y;
                     int hh;
@@ -1613,6 +1698,7 @@ void fn_00023fb0(int v)
                     pos[1] = y;
                     fn_00037fe8((uint8_t *)G(0x46fa0) + v * 0x30, pos, vz);
                 }
+                /* turn it to the camera; larger and denser with distance */
                 AT_F32(e, 0x208) = k * -3.0f;
                 AT_F32(e, 0x20c) = AT_F32(vp, 0x3b0) + 180.0f;
                 AT_F32(e, 0x210) = 0.0f;
@@ -1651,12 +1737,13 @@ void fn_00023fb0(int v)
         fn_000042b0(1, 0x201, 1);
         G_U8(0x446e0 + v) = 1;
     } else {
-        /* 2D menus with a 3D car / track showcase: title strings 0x472a0 / 0x47520, icon list
-         * 0x474f4, then fn_000128a8 draws it */
+        /* menu screens: set the title (0x472a0), the subtitle for the selected row (0x47520)
+         * and the props (0x474f4), then fn_000128a8 draws the row of props */
         int32_t *q = (int32_t *)G(0x474f4);
 
         if (G_S32(0x3fa24) == 0x1e)
             fn_00012464(v);
+        /* title screens: just the game's name */
         if (G_S32(0x3fa24) == 5) {
             G_S32(0x3ec00) = 1;
             G_S32(0x3f99c) = -1;
@@ -1673,6 +1760,8 @@ void fn_00023fb0(int v)
             q[0] = 0x82;
             fn_000128a8(v);
         }
+        /* main menu: championship, single race, capture the flag, hot pursuit, time trial,
+         * settings */
         if (G_S32(0x3fa24) == 10) {
             static const uint32_t names[6] = { 0x47cf0, 0x47e10, 0x47e28, 0x47d50, 0x47e34, 0x47e0c };
 
@@ -1700,6 +1789,8 @@ void fn_00023fb0(int v)
             G_S32(0x3ec00) = 7;
             G_S32(0x3f99c) = 0x78;
             G_F32(0x3ebdc) = 0.24f;
+            /* text of the selected row: music, drivers, laps, difficulty, pit stops, drive
+             * assist, tilting horizon, with its current value */
             switch (G_S32(0x3faa8)) {
             case 0:
                 snprintf(t, 0x20, "%s: %s", M20_STR(0x47d54),
@@ -1756,6 +1847,7 @@ void fn_00023fb0(int v)
             G_S32(0x3ec00) = optm_options_rows(q, t);
             fn_000128a8(v);
         }
+        /* number of players, 1..4 */
         if (G_S32(0x3fa24) == 0xb) {
             static const uint32_t names[4] = { 0x47db0, 0x47e38, 0x47e30, 0x47d38 };
 
@@ -1771,10 +1863,12 @@ void fn_00023fb0(int v)
             q[3] = 0x7c;
             fn_000128a8(v);
         }
+        /* car and car colour */
         if (G_S32(0x3fa24) == 0x14)
             fn_0002889c(tcar, v);
         if (G_S32(0x3fa24) == 0x15)
             fn_0002889c(tcar, v);
+        /* automatic or manual transmission, under the team logo of car 0 */
         if (G_S32(0x3fa24) == 0x19) {
             G_S32(0x3ec00) = 2;
             G_S32(0x3f99c) = AT_S32(G(0x48ae0), 8);
@@ -1786,6 +1880,7 @@ void fn_00023fb0(int v)
             q[1] = 0x8c;
             fn_000128a8(v);
         }
+        /* character, then name; both show the face model */
         if (G_S32(0x3fa24) == 0x17) {
             G_S32(0x3ec00) = 2;
             m20_track_icon();
@@ -1808,7 +1903,8 @@ void fn_00023fb0(int v)
         }
     }
 
-    /* lens flares (0x479a0, x / y / depth, G_S32(0x3f944) of them) in clear weather */
+    /* sun glints on the water (0x479a0, x / y / depth, G_S32(0x3f944) of them, collected while
+     * drawing the water tiles) by day without rain */
     if (G_F32(0x3ea0c) < 1.0f && G_F32(0x3ea00) < 1.0f) {
         float vh = AT_F32(vw, 0x58), vwid = AT_F32(vw, 0x48);
         int i;
@@ -1842,7 +1938,8 @@ void fn_00023fb0(int v)
     fn_00028864();
     fn_00004e68(0.0f, 0.0f, 0.0f, 1.0f, AT_F32(vw, 0x48) / AT_F32(vw, 0x58), 1.0f);
 
-    /* sun glare (tex 0xa2) when the sun is on screen */
+    /* sun glare (tex 0xa2) when the sun is on screen. Its alpha +0x3f8 fades with the sun being
+     * covered (fn_0002c2d8). */
     if (G_F32(0x3ea0c) < 1.0f && G_F32(0x3ea00) < 1.0f) {
         int sx = AT_S32(vp, 0x3fc), sy = AT_S32(vp, 0x400);
 
@@ -1861,9 +1958,9 @@ void fn_00023fb0(int v)
     }
 }
 
-/* 0x00027b44 -- "new car unlocked" style banner: name in quotes plus description from the
- * tables at 0x44200 / 0x43600 (32 bytes per entry), fading out after menu time 250
- * (guess: Menu_DrawUnlockBanner). */
+/* 0x00027b44 -- "now playing" banner: speaker icon, song title in quotes (0x44200) and artist
+ * (0x43600, both 32 bytes per song), fading out after menu time 250. Shown only when the song
+ * 0x3e9ec is not the last one shown, 0x3e9e8. */
 void fn_00027b44(void)
 {
     char name[32], desc[32];
@@ -1891,8 +1988,8 @@ void fn_00027b44(void)
     fn_00023808(M20_TXT, 100.0f, (float)(base - 45), 1.0f, 1.0f, 0xff, 0xff, 0xff, a, 4);
 }
 
-/* 0x00027d90 -- menu row with a toggle icon: icon 0 at full alpha, icon 10 overlaid with the
- * blink alpha 0x3fa30 (guess: Menu_DrawBlinkRow10). */
+/* 0x00027d90 -- button hint for left / right: icon 0 with icon 10 blinking over
+ * it, and a label. */
 void fn_00027d90(int row, const char *text)
 {
     int base;
@@ -1912,7 +2009,7 @@ void fn_00027d90(int row, const char *text)
     fn_00023808(M20_TXT, 75.0f, (float)(base - 152), 0.8f, 0.8f, 0xff, 0xff, 0xff, 0xff, 4);
 }
 
-/* 0x00027ef4 -- as fn_00027d90 with icon 9 blinking (guess: Menu_DrawBlinkRow9). */
+/* 0x00027ef4 -- the same for up / down, with icon 9 blinking. */
 void fn_00027ef4(int row, const char *text)
 {
     int base;
@@ -1932,13 +2029,14 @@ void fn_00027ef4(int row, const char *text)
     fn_00023808(M20_TXT, 75.0f, (float)(base - 152), 0.8f, 0.8f, 0xff, 0xff, 0xff, 0xff, 4);
 }
 
-/* 0x00028058 -- minimap (guess: Hud_DrawMinimap). The track is the waypoint list at 0x45640
- * ({float row, col} per entry, 1..0x3f948) drawn with the tile ids of the grid at 0x44800
- * (20 bytes per row) from the 5x5 tile sheet 0x9d; then (draw_cars) the AI cars, the player
- * cars and the marker at 0x47244. (x, y): screen origin; cell: tile pitch; hilite: waypoint
- * index to highlight (the 6 waypoints up to it fade in red), < 0 = none. */
+/* 0x00028058 -- minimap. The track is the racing line at 0x45640 ({float row, col} per point,
+ * 1..0x3f948) drawn with the tile ids of the grid at 0x44800 (20 bytes per row) from the 5x5 tile
+ * sheet 0x9d; then (draw_cars) the traffic, the participants and a flag lying on the road. (x, y):
+ * screen origin; cell: tile pitch; hilite: point to highlight (the 6 points up to it fade in red),
+ * < 0 = none. */
 void fn_00028058(int draw_cars, int x, int y, int cell, int hilite)
 {
+    /* 0x3f96c / 0x3f970: middle row / column of the track, to centre it */
     int cs = cell + 1;
     int oy = y - (G_S32(0x3f96c) - 10) * cs;
     int ox = x - (10 - G_S32(0x3f970)) * cell;
@@ -1965,6 +2063,8 @@ void fn_00028058(int draw_cars, int x, int y, int cell, int hilite)
             sy = (ix - 10) * cs + oy;
             sx = (10 - iy) * cell + ox;
             tile = grid[cx * 20 + cy];
+            /* Colours: green for the two checkpoints (0x3f94c, 0x3f950); in capture the flag
+             * also light green for the points the flag has already been driven over (0x45e38). */
             if (G_S32(0x3f9dc) == G_S32(0x3ebe0)) {
                 if (i == 1)
                     fn_00004fb4(0xff, 0, 0, 0xfa);
@@ -1999,7 +2099,8 @@ void fn_00028058(int draw_cars, int x, int y, int cell, int hilite)
         int top = oy - 10 * cs;
         int right = ox + cell * 10;
 
-        /* AI cars (car table 0x48ae0, 0x678 bytes per car; world pos at +0x2bc / +0x2c4) */
+        /* cars that do not take part (car table 0x48ae0, world position at +0x2bc / +0x2c4); in
+         * hot pursuit the target red and the police blue */
         for (i = G_S32(0x3e9ac); i < G_S32(0x3e9c8); i++) {
             uint8_t *car = (uint8_t *)G(0x48ae0) + i * 0x678;
             float fa = fcs * AT_F32(car, 0x2bc) / 812.0f;
@@ -2017,7 +2118,8 @@ void fn_00028058(int draw_cars, int x, int y, int cell, int hilite)
             fn_0000526c(0x9d, (float)(right - (int)fb), (float)(top + (int)fa), 8.0f, 8.0f, 0.95f,
                         0.01f, 0.41f, 0.18f, 0.18f, 0.0f, 0.0f, 0.0f, 4);
         }
-        /* player cars: arrow (tile 11, 7 px) or dot (tile 0, 9 px), rotated by the heading */
+        /* participants in their paint colour: dot (tile 0, 9 px), or tile 11 (7 px) for the
+         * flag carrier, rotated by the heading */
         for (i = 0; i < G_S32(0x3e9ac); i++) {
             uint8_t *car = (uint8_t *)G(0x48ae0) + i * 0x678;
             int flag = AT_S32(car, 0x104);
@@ -2034,7 +2136,7 @@ void fn_00028058(int draw_cars, int x, int y, int cell, int hilite)
                         (float)(tile % 5) * 0.2f + 0.001f, (float)(tile / 5) * 0.2f + 0.01f, 0.18f,
                         0.18f, -90.0f - AT_F32(car, 0x244), (float)(sx + 4), (float)(sy + 4), 4);
         }
-        /* checkpoint marker (single-race mode) */
+        /* capture the flag: the flag while nobody carries it */
         if (G_S32(0x3f9dc) == G_S32(0x3ebe0) && G_S32(0x3f9b0) <= -1) {
             uint32_t c = G_U32(0x3eb7c);
             const float *m = (const float *)G(0x47244);
@@ -2051,8 +2153,7 @@ void fn_00028058(int draw_cars, int x, int y, int cell, int hilite)
     }
 }
 
-/* 0x0002877c -- menu row icon 7 at (197, base - 70) with the string 0x47cdc
- * (guess: Menu_DrawIcon7Label). */
+/* 0x0002877c -- button hint "Back" (icon 7) at (197, base - 70). */
 void fn_0002877c(void)
 {
     int base = G_S32(0x3f868);
@@ -2065,7 +2166,7 @@ void fn_0002877c(void)
     fn_00023808(M20_TXT, 230.0f, (float)(base - 62), 0.8f, 0.8f, 0xff, 0xff, 0xff, 0xff, 4);
 }
 
-/* 0x00028864 -- resets the 2D draw state (white, ortho, alpha blend) (guess: Draw_Begin2D). */
+/* 0x00028864 -- resets the 2D draw state (white, ortho, alpha blend, no fog). */
 void fn_00028864(void)
 {
     fn_00005008(0xffffffffu);
@@ -2077,8 +2178,9 @@ void fn_00028864(void)
     fn_0001e8c0(-1.0f); /* fog off */
 }
 
-/* 0x0002889c -- sets the race title strings (0x472a0 / 0x47520) for game modes 0x14 / 0x15,
- * the camera car (0x3f99c) and starts the race transition (guess: Race_SetupTitle). */
+/* 0x0002889c -- menu screens 0x14 (car) and 0x15 (car colour): sets the title ("Player n", in
+ * hot pursuit with chaser or target) and subtitle, shows the team logo of `car` beside it, and
+ * draws the props for viewport arg. */
 void fn_0002889c(int car, int arg)
 {
     G_S32(0x3ec00) = 2;

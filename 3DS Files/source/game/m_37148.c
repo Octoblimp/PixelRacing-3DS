@@ -27,6 +27,7 @@
 #define SMD_SLOT_SIZE 0x2d4
 #define SMD_INITED 0x5d3f0u
 
+/* The translated prototypes pass many pointers as int; these convert both ways. */
 #define P2I(p) ((int)(intptr_t)(p))
 #define I2P(i) ((void *)(intptr_t)(i))
 
@@ -36,6 +37,7 @@ static float (*m37148_mtx(void *arr, int i))[4]
     return (float (*)[4])I2P(fn_00004614(P2I(arr), i));
 }
 
+/* Address of model slot `slot`. */
 static uint8_t *m37148_slot(int slot)
 {
     return (uint8_t *)G(SMD_SLOTS) + slot * SMD_SLOT_SIZE;
@@ -273,7 +275,8 @@ void fn_00037c28(float *a, float *b, float *axb)
 }
 
 /* 0x00037c78 -- MTXPerspective through GL: glFrustumf from fovY (degrees), aspect, n, f into
- * the projection matrix, read back into out[16]. Matrix mode is left GL_PROJECTION. */
+ * the projection matrix, read back into out[16]. Matrix mode is left GL_PROJECTION. The 3.14
+ * is the original's. */
 void fn_00037c78(float *out, float fovY, float aspect, float n, float f)
 {
     float t, r;
@@ -502,7 +505,7 @@ int fn_0003836c(int slot, const char *path, float scale, int calcBounds, int cal
         if (fn_00005784(&file, 0, name) < 0) { /* CxReadFile */
             ret = -2;
         } else {
-            int nodes = AT_S32(file, 0x18);
+            int nodes = AT_S32(file, 0x18);   /* +0x1c is the vertex count */
             float *bones;
             /* node records {char name[0x1c]; s32 parent} at 0x20; every node writes the same
              * slot fields (only one node in every shipped model) */
@@ -510,6 +513,7 @@ int fn_0003836c(int slot, const char *path, float scale, int calcBounds, int cal
                 strncpy((char *)s + 0xc, (const char *)file + 0x20 + k * 0x20, 0x1c);
                 AT_S32(s, 0x68) = AT_S32(file, 0x3c + k * 0x20);
             }
+            /* node matrices; inv0/inv1 are scratch for the inverses below */
             AT_S32(s, 0x26c) = nodes;
             AT_PTR(s, 0x264) = fn_000055f8(nodes * 0x30);
             AT_PTR(s, 0x268) = fn_000055f8(AT_S32(s, 0x26c) * 0x30);
@@ -546,9 +550,12 @@ int fn_0003836c(int slot, const char *path, float scale, int calcBounds, int cal
             AT_F32(s, 0x2ac) = ((float *)AT_PTR(s, 0x1ec))[1];
             fn_00004800(P2I(s + 0x270), P2I(AT_PTR(s, 0x1ec))); /* VECCopy(bone 0 pos) */
             fn_000047f8(P2I(s + 0x27c), 0.0f, 0.0f, 0.0f);   /* rotation = 0 */
+            /* First matrix update, then the inverse bind matrices. iOS computes them too, but
+             * nothing reads them and they are freed at the end. */
             fn_0003882c(s, 0, NULL, NULL, NULL);
             fn_000389d0(inv0, AT_PTR(s, 0x264), AT_S32(s, 0x26c));
             fn_000389d0(inv1, AT_PTR(s, 0x268), AT_S32(s, 0x26c));
+            /* vertices, repacked to 16 bytes each */
             AT_S32(s, 4) = AT_S32(file, 0x1c);
             AT_PTR(s, 8) = fn_000055f8(AT_S32(s, 4) << 4);
             fn_00038228(s, file, scale);
@@ -568,6 +575,8 @@ int fn_0003836c(int slot, const char *path, float scale, int calcBounds, int cal
         sys_log("SmdLoadModel Error: cannot load %s, errcode %d\n", name, ret);
 
     if (calcBounds == 1) {
+        /* Bounds pass over the packed vertices. The models are Z-up, so the ground is at min
+         * z. */
         int16_t minZ = (int16_t)1000000; /* 16960: the iOS code truncates 1e6 to a short */
         float mnx = 1e6f, mnz = 1e6f, mny = 1e6f;
         float mxx = -1e6f, mxz = -1e6f, mxy = -1e6f;
@@ -730,6 +739,7 @@ int fn_00038a98(int slot, int tex, int parentSlot, int parentNode, int unused, i
 {
     uint8_t *s = m37148_slot(slot);
     Mtx34 root;
+    /* node matrices, hung on the parent model's node when there is one */
     if (parentSlot == -1) {
         fn_0003882c(s, 1, NULL, NULL, root);
     } else {
@@ -751,13 +761,15 @@ int fn_00038a98(int slot, int tex, int parentSlot, int parentNode, int unused, i
         }
         fn_00004e08(tex); /* bind texture (iOS also leaves 0x84c0 in r1) */
         glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minFilter);
-        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, 9728.0f);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, 9728.0f); /* GL_NEAREST */
     }
     fn_00004e44(P2I(m37148_mtx(AT_PTR(s, 0x264), 0))); /* modelview = node 0 */
+    /* Interleaved 16-byte vertices: position +0, normal +6, UV +12. */
     glEnableClientState(GL_NORMAL_ARRAY);
     glVertexPointer(3, GL_SHORT, 16, AT_PTR(s, 8));
     glNormalPointer(GL_SHORT, 16, (uint8_t *)AT_PTR(s, 8) + 6);
     glTexCoordPointer(2, GL_SHORT, 16, (uint8_t *)AT_PTR(s, 8) + 12);
+    /* the UVs are packed as 1/1024 units */
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
     glScalef(1.0f / 1024.0f, 1.0f / 1024.0f, 1.0f);

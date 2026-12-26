@@ -9,6 +9,7 @@
 #
 # Usage: tools/run_azahar.ps1 -Target "3DS Files\ModelView.3dsx" -Script "wait:6,shot:boot,key:W,wait:1,shot:next"
 #   steps: wait:<seconds>  key:<letter|UP|DOWN|LEFT|RIGHT>[:<hold ms>]  shot:<name>
+#   shots go to -OutDir (default %TEMP%\pixelracing_azahar) as <name>.png
 param(
     [string]$Target = "3DS Files\PixelRacing-3DS.3dsx",
     [string]$Script = "wait:8,shot:boot",
@@ -23,6 +24,10 @@ if ($OutDir -eq "") { $OutDir = Join-Path $env:TEMP "pixelracing_azahar" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 if (-not (Test-Path $Target)) { throw "not found: $Target" }
 
+# Win32 helpers. DismissPopups closes (WM_CLOSE, 0x10) the emulator's titled Qt dialogs, which would
+# otherwise sit over the game; the main window, other "Azahar..." ones and untitled ones stay.
+# Key posts WM_KEYDOWN / WM_KEYUP (0x100 / 0x101) with a pause in between. Capture saves the
+# window as a PNG.
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -77,6 +82,7 @@ public class PrCap {
 "@ -ReferencedAssemblies System.Drawing -ErrorAction SilentlyContinue
 [void][PrCap]::SetProcessDPIAware()
 
+# Virtual-key codes of the arrow keys; letters are their own code.
 $vk = @{ UP = 38; DOWN = 40; LEFT = 37; RIGHT = 39 }
 # Never touch other Azahar instances (another project may be running one): this script only
 # drives and closes the process it starts. Two instances share Azahar's user folder, so a run

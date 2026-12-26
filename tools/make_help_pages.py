@@ -28,6 +28,7 @@ SERIF = "times.ttf"      # the pages' body text is set in Times
 SANS = "arial.ttf"       # their button labels in Helvetica / Arial
 SANS_BOLD = "arialbd.ttf"
 
+# colours: body text, the button icons, the labels redrawn on the page's own buttons
 INK = (40, 40, 40)
 ICON = (70, 70, 70)
 LABEL = (90, 90, 90)
@@ -54,6 +55,9 @@ def load(path):
 
 
 # ------------------------------------------------------------------ 3DS button icons
+#
+# All centred on (cx, cy). filled = solid with white text, for the page's Back / Next / Exit;
+# outlined ones go in the controls list.
 
 def icon_round(d, cx, cy, letter, filled):
     r = 11 if not filled else 9

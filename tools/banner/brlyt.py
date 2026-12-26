@@ -14,10 +14,13 @@ import struct
 import sys
 
 
+# NUL-terminated string at the start of b.
 def _str(b):
     return b.split(b"\0", 1)[0].decode("latin1")
 
 
+# Walk the tagged sections after the file header: yields (tag, file offset, section bytes). Offsets
+# in the readers below are from the section's start, 8-byte tag + size included.
 def _sections(data, magic):
     if data[:4] != magic:
         raise ValueError(f"not {magic!r}")
@@ -31,16 +34,20 @@ def _sections(data, magic):
 
 def parse_brlyt(data):
     lay = {"textures": [], "materials": [], "panes": []}
+    # pas1 / pae1 open and close the child list of the pane before them; `stack` holds the
+    # panes that are open.
     stack, last = [], None
     for tag, _, s in _sections(data, b"RLYT"):
         if tag == "lyt1":
             lay["width"], lay["height"] = struct.unpack(">ff", s[12:20])
+        # texture names; string offsets count from the end of the 12-byte header
         elif tag == "txl1":
             n = struct.unpack(">H", s[8:10])[0]
             base = 12
             for i in range(n):
                 off = struct.unpack(">I", s[base + i * 8:base + i * 8 + 4])[0]
                 lay["textures"].append(_str(s[base + off:]))
+        # materials: the low 4 bits of the flags word give the texture count
         elif tag == "mat1":
             n = struct.unpack(">H", s[8:10])[0]
             for i in range(n):
@@ -82,6 +89,7 @@ def parse_brlan(data):
             continue
         frames, loop, _, ntex, nentries, eoff = struct.unpack(">HBBHHI", s[8:20])
         anim["frames"], anim["loop"] = frames, bool(loop)
+        # one entry per animated pane (or material), each with its tags, each with its tracks
         for i in range(nentries):
             po = struct.unpack(">I", s[eoff + i * 4:eoff + i * 4 + 4])[0]
             e = s[po:]
@@ -104,6 +112,8 @@ def parse_brlan(data):
                         else:  # step: frame, u16 value, pad
                             f_, v = struct.unpack(">fH", kk[koff + j * 8:koff + j * 8 + 6])
                             keys.append((f_, float(v), 0.0))
+                    # RLTS tracks carry a texture matrix index; it is folded into the target so
+                    # several matrices of one pane stay apart.
                     tracks.append((ttype, target if ttype != "RLTS" else idx * 10 + target, keys))
             anim["panes"][name] = tracks
     return anim

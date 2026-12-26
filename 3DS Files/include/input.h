@@ -1,4 +1,4 @@
-/* 3DS input: touch screen, buttons, circle pad, accelerometer/gyro.
+/* 3DS input: touch screen, buttons, circle pad, accelerometer.
  *
  * The iOS game is driven by up to 10 touches on its virtual screen and the accelerometer.
  * input.c turns the bottom screen and the physical controls into that shape: real touches
@@ -23,7 +23,7 @@ void input_init(void);
 void input_exit(void);
 /* Once per 60 Hz tick, before the game reads anything. */
 void input_update(void);
-/* Called after the game tick (clears per-tick edges). */
+/* Called after the game tick: remembers what was held, for InputTouch.moved. */
 void input_end_tick(void);
 
 /* Touches for the game's touch table, real ones first. Returns the count. */
@@ -35,7 +35,7 @@ void input_accel_g(float g[3]);
 /* Switches the accelerometer on (tilt steering) or off (level gravity from then on). */
 void input_motion(bool on);
 
-/* Raw state for the platform layer. */
+/* KEY_* bits held, and pressed this tick. */
 uint32_t input_held(void);
 uint32_t input_down(void);
 /* Circle pad, -1..1. */

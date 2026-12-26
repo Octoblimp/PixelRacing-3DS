@@ -6,19 +6,20 @@
 #include "net_uds.h"
 #include "sys.h"
 
-#define NET_COMM_ID 0x0B3D9000u  /* derived from the title's unique id 0xB3D90 */
+#define NET_COMM_ID 0x0B3D9000u  /* from the title's unique id 0xB3D90; scans only see it */
 #define NET_DATA_CHANNEL 1
+/* UDS wants a passphrase for its encryption. It is the same in every copy, not a secret. */
 static const char k_pass[] = "PixelRacing3D-uds";
 
 static bool s_init, s_active, s_host;
 static udsBindContext s_bind;
-static udsNetworkScanInfo *s_scan;
+static udsNetworkScanInfo *s_scan; /* last scan's result, kept for net_join */
 static size_t s_scan_count;
 static char s_names[NET_MAX_PLAYERS + 1][32];
 
 bool net_init(void) {
     if (s_init) return true;
-    s_init = R_SUCCEEDED(udsInit(0x3000, NULL));
+    s_init = R_SUCCEEDED(udsInit(0x3000, NULL)); /* shared memory for received packets */
     if (!s_init) sys_log("udsInit failed");
     return s_init;
 }
@@ -91,6 +92,7 @@ int net_scan(NetHostInfo *out, int max) {
 bool net_join(int index) {
     if (!s_scan || index < 0 || (size_t)index >= s_scan_count) return false;
     Result r = 0;
+    /* Connecting often fails the first few times. */
     for (int tries = 0; tries < 10; tries++) {
         r = udsConnectNetwork(&s_scan[index].network, k_pass, sizeof k_pass, &s_bind,
                               UDS_BROADCAST_NETWORKNODEID, UDSCONTYPE_Client, NET_DATA_CHANNEL,
@@ -141,6 +143,7 @@ bool net_send(uint16_t dest, const void *msg, int size) {
     if (!s_active || size <= 0 || size > NET_MAX_MSG) return false;
     u16 to = dest == NET_BROADCAST ? UDS_BROADCAST_NETWORKNODEID : dest;
     Result r = udsSendTo(to, NET_DATA_CHANNEL, UDS_SENDFLAG_Default, msg, size);
+    /* A packet that didn't go out is not an error here: the callers repeat what matters. */
     if (UDS_CHECK_SENDTO_FATALERROR(r)) {
         sys_log("udsSendTo %08lx", (unsigned long)r);
         return false;

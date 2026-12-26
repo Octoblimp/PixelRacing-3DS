@@ -65,6 +65,8 @@ def u8_list(data):
     root, hsize, doff = struct.unpack(">III", data[4:16])
     n = struct.unpack(">I", data[root + 8:root + 12])[0]
     strtab = root + n * 12
+    # 12-byte nodes: type (1 = directory), 24-bit name offset, then offset and size for a file,
+    # parent and end index for a directory. Node 0 is the root and its end index is the node count.
     nodes = [struct.unpack(">BBHII", data[root + i * 12:root + i * 12 + 12]) for i in range(n)]
 
     def name(i):
@@ -108,6 +110,7 @@ def main():
         open(os.path.join(a.out, fn), "wb").write(data)
         note = f"{len(data)} B"
         typ = data[0]
+        # the type byte alone is a weak test, so a failed decompression just means it was not LZ77
         if typ in (0x10, 0x11) and data[:4] != b"\x55\xAA\x38\x2D":
             try:
                 data = lz77(data)

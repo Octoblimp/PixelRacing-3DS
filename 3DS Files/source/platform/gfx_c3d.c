@@ -28,16 +28,18 @@
 #include "sys.h"
 
 #define MAX_TEXTURES 512
-#define MAX_PACKETS 2048
-#define RING_SIZE (3u << 20) /* per frame; two frames in flight */
+#define MAX_PACKETS 2048         /* draws per frame; any more are dropped */
+#define RING_SIZE (3u << 20)     /* copied vertex data per frame; there are three rings */
 
+/* Finished render target (tiled RGBA8) -> screen (linear RGB8), no scaling. */
 #define DISPLAY_TRANSFER_FLAGS                                                                    \
     (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |              \
      GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |  \
      GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 
+/* A GL texture name. */
 typedef struct {
-    bool used, has_data;
+    bool used, has_data; /* name handed out; `tex` holds an image */
     bool transposed; /* framebuffer copies: rotated relative to GL */
     C3D_Tex tex;
     int w, h;
@@ -45,6 +47,7 @@ typedef struct {
     GPU_TEXTURE_WRAP_PARAM ws, wt;
 } GLTex;
 
+/* One gl*Pointer array. */
 typedef struct {
     bool enabled;
     GLint size;
@@ -53,8 +56,10 @@ typedef struct {
     const void *ptr;
 } GLArray;
 
-enum { PK_DRAW, PK_CLEAR, PK_SCREEN };
+enum { PK_DRAW, PK_CLEAR, PK_SCREEN }; /* PK_SCREEN is not used */
 
+/* One recorded draw with all the state it needs. Attribute arrays are in shader input order:
+ * 0 position, 1 normal, 2 texture coordinate; size 0 = not supplied, fixed value used. */
 typedef struct {
     u8 kind;
     u8 screen;
@@ -68,7 +73,7 @@ typedef struct {
     bool interleaved_direct; /* buffer holds all enabled attribs with their own offsets */
     bool game_vb;            /* buf_addr points at the game's own vertex data (not the ring) */
     bool batched;            /* small unlit draw, modelview applied on the CPU: see batch_draw */
-    u32 attr_addr[3];        /* per-attribute addresses when not interleaved */
+    u32 attr_addr[3];        /* separate buffers (no path makes these at the moment) */
     u16 attr_stride[3];
     float fixed_nrm[3], fixed_tc[2];
     /* matrices: row-major 4x4 for uniforms */
@@ -83,7 +88,7 @@ typedef struct {
     GPU_TESTFUNC depth_func;
     GPU_BLENDFACTOR src, dst;
     GPU_CULLMODE cull_mode;
-    s16 vp[4], sc[4];
+    s16 vp[4], sc[4];   /* viewport, scissor: x, y, w, h in GL window space */
     float fog_start, fog_end;
     u32 fog_color;
     /* clear */
@@ -94,8 +99,11 @@ typedef struct {
 static C3D_RenderTarget *s_top_l, *s_top_r, *s_bot;
 static DVLB_s *s_dvlb;
 static shaderProgram_s s_prog;
+/* Uniform registers of gl.v.pica. */
 static int u_proj, u_mv, u_tm, u_color, u_lpos, u_lamb, u_ldif, u_lflag, u_tcflip, u_fog;
 
+/* The GL state, starting at GL's own defaults. GL calls only change these; new_packet and
+ * fill_common copy them into the packet of each draw. Texture 0 is never used, as in GL. */
 static GLTex s_tex[MAX_TEXTURES];
 static GLuint s_bound;
 static GLArray s_va, s_na, s_ta;
@@ -114,12 +122,13 @@ static float s_model_amb[4] = {0.2f, 0.2f, 0.2f, 1};
 static float s_fog_start = 0, s_fog_end = 1, s_fog_color[4];
 static GLint s_vp[4] = {0, 0, 400, 240}, s_sc[4] = {0, 0, 400, 240};
 static GfxScreen s_screen = GFX_SCREEN_TOP;
-static float s_iod;
+static float s_iod;   /* 3D strength for this frame, 0 = 2D */
 
+/* Recording. Three packet lists and rings rotate, see s_rthread; s_pk is the current list. */
 static Packet *s_pk, *s_pkbuf[3];
 static int s_npk, s_last_draws;
 static int s_frame;
-static float s_cmd_peak;
+static float s_cmd_peak;   /* fullest command buffer so far, 0..1 */
 static u8 *s_ring[3];
 static u32 s_ring_off;
 static int s_ring_idx;
@@ -135,7 +144,7 @@ void *gfxGL_LinearAlloc(uint32_t size) { return linearMemAlign(size, 0x80); }
 void gfxGL_LinearFree(void *p) { if (p) linearFree(p); }
 void gfxGL_Flush(const void *p, uint32_t size) { GSPGPU_FlushDataCache(p, size); }
 int gfxGL_LastDrawCount(void) { return s_last_draws; }
-static float s_wait_ms, s_build_ms, s_sync_ms;
+static float s_wait_ms, s_build_ms, s_sync_ms;   /* timings for the debug log */
 void gfxGL_FrameTimes(float *wait_ms, float *build_ms, float *gpu_ms, float *sync_ms) {
     *wait_ms = s_wait_ms;
     *build_ms = s_build_ms;
@@ -157,8 +166,9 @@ void gfxGL_FrameTimes(float *wait_ms, float *build_ms, float *gpu_ms, float *syn
  * render thread touches citro3d). Not inside the frame: a race loads dozens of textures at
  * once, more than citro3d's GX queue holds (it panics when full). The main-memory copy is
  * freed by the main thread afterwards. */
-#define VRAM_RESERVE (64 * 1024)
+#define VRAM_RESERVE (64 * 1024) /* left free */
 #define MAX_VJOBS 128
+/* queued by the main thread -> copied by the render thread (done) -> freed by the main thread */
 enum { VJ_FREE, VJ_QUEUED, VJ_DONE };
 typedef struct {
     void *staging, *dst;
@@ -189,6 +199,7 @@ static void tex_to_vram(C3D_Tex *tex) {
     C3D_Tex v;
     C3D_TexInitParams ip = {tex->width, tex->height, tex->maxLevel, tex->fmt, GPU_TEX_2D, true};
     if (!C3D_TexInitWithParams(&v, NULL, ip)) return;
+    /* a VRAM texture laid out differently could not take a plain copy */
     if (v.size != size) {
         C3D_TexDelete(&v);
         return;
@@ -257,8 +268,8 @@ void gfxGL_TexStats(uint32_t *vram_kb, uint32_t *main_kb, uint32_t *vram_free_kb
     *vram_free_kb = vramSpaceFree() / 1024;
 }
 
-/* The start is 16-byte aligned and the size is not rounded, so batch_draw can append to the
- * last allocation with ring_append. */
+/* Vertex memory for this frame, NULL when the ring is full. The start is 16-byte aligned and
+ * the size is not rounded, so batch_draw can append to the last allocation with ring_append. */
 static void *ring_alloc(u32 size) {
     u32 off = (s_ring_off + 15) & ~15u;
     if (off + size > RING_SIZE) return NULL;
@@ -288,6 +299,7 @@ static void mtx_mul(float *r, const float *a, const float *b) {
     memcpy(r, t, 64);
 }
 
+/* GL column-major -> citro3d's rows, as the shader multiplies them (dp4 per row). */
 static void to_c3d(C3D_Mtx *o, const float *m) {
     for (int r = 0; r < 4; r++) {
         o->r[r].x = m[0 * 4 + r];
@@ -297,6 +309,7 @@ static void to_c3d(C3D_Mtx *o, const float *m) {
     }
 }
 
+/* The matrix glMatrixMode selected. */
 static float *cur_mtx(void) {
     switch (s_matmode) {
     case GL_PROJECTION: return s_m[1];
@@ -368,6 +381,7 @@ static inline int clamp255(float v) {
     return i < 0 ? 0 : i > 255 ? 255 : i;
 }
 
+/* Float colour -> the PICA's colour registers (red in the low byte). */
 static u32 rgba8(const float *c) {
     return (u32)clamp255(c[0]) | (u32)clamp255(c[1]) << 8 | (u32)clamp255(c[2]) << 16 |
            (u32)clamp255(c[3]) << 24;
@@ -380,8 +394,10 @@ static void render_thread_start(void);
 static void render_thread_stop(void);
 
 void gfxGL_Init(void) {
+    /* room for several hundred draws, those of the top screen twice for 3D */
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 4);
     LightLock_Init(&s_vlock);
+    /* The framebuffers are rotated: 240 wide, 400 or 320 high. */
     s_top_l = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
     s_top_r = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
     s_bot = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
@@ -433,12 +449,13 @@ void gfxGL_Exit(void) {
 }
 
 void gfxGL_SetStereo(float iod) { s_iod = iod; }
-static float s_plane = 120.0f, s_hud;
+static float s_plane = 120.0f, s_hud; /* see replay's stereo part */
 void gfxGL_SetStereoDepth(float plane, float hud) {
     s_plane = plane;
     s_hud = hud;
 }
 
+/* Starts recording into the next buffer set. gfxGL_EndFrame has made sure it is free. */
 void gfxGL_BeginFrame(void) {
     s_ring_idx = (s_ring_idx + 1) % 3;
     s_pk = s_pkbuf[s_ring_idx];
@@ -447,8 +464,8 @@ void gfxGL_BeginFrame(void) {
     s_screen = GFX_SCREEN_TOP;
 }
 
-/* Forget the draws recorded so far this frame (sys.c: ticks that are not shown). The ring
- * side stays the same: the other side may still be in use by the GPU. */
+/* Forget the draws recorded so far this frame (sys.c: ticks that are not shown). The
+ * buffer set stays the same: the other two may still be in use. */
 void gfxGL_DiscardDraws(void) {
     s_npk = 0;
     s_ring_off = 0;
@@ -479,6 +496,7 @@ static void fog_init(void) {
     u8 *d = s_fogtex.data;
     for (u32 y = 0; y < 8; y++)
         for (u32 x = 0; x < 8; x++) {
+            /* texel position inside the 8x8 tile (morton8) */
             u32 m = (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3;
             d[m] = (u8)(x * 255 / 7);
         }
@@ -487,9 +505,10 @@ static void fog_init(void) {
     C3D_TexSetWrap(&s_fogtex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
 }
 
-static struct RcFog { int fog; u32 fog_color; } *rc_fog(void);
+static struct RcFog { int fog; u32 fog_color; } *rc_fog(void); /* what is set now, see s_rc */
 static void unif_set(int reg, float x, float y, float z, float w);
 
+/* Fog for one draw: shader parameters and TexEnv stage 1 (a pass-through without fog). */
 static void set_fog(const Packet *p) {
     struct RcFog *rc = rc_fog();
     if (!p->fog) {
@@ -545,6 +564,7 @@ static struct {
 static struct RcFog s_rc_fog;
 static struct RcFog *rc_fog(void) { return &s_rc_fog; }
 
+/* Writes a vertex shader uniform unless it holds that value already. */
 static void unif_set(int reg, float x, float y, float z, float w) {
     if (reg < 0 || reg >= 96) return;
     C3D_FVec *c = &s_rc.unif[reg];
@@ -554,6 +574,7 @@ static void unif_set(int reg, float x, float y, float z, float w) {
     C3D_FVUnifSet(GPU_VERTEX_SHADER, reg, x, y, z, w);
 }
 
+/* Forgets the cached state. The fog unit is kept off for good, see fog_init. */
 static void rc_reset(void) {
     memset(&s_rc, 0, sizeof s_rc);
     s_rc.depth_test = s_rc.cull = s_rc.blend = -1;
@@ -576,6 +597,8 @@ static void unif_mtx(int reg, const C3D_Mtx *m) {
 
 static float s_rplane = 120.0f, s_rhud; /* the frame being built: screen plane, HUD depth */
 
+/* Issues one packet to the bound render target. scr_w: 400 or 320. eye: 0 for no stereo, else
+ * the signed sideways shift of this eye's picture. */
 static void replay(const Packet *p, int scr_w, float eye) {
     u32 x, y, w, h;
     fb_rect(scr_w, p->vp, &x, &y, &w, &h);
@@ -627,6 +650,7 @@ static void replay(const Packet *p, int scr_w, float eye) {
     unif_set(u_lflag, p->lflag.x, 0, 0, 0);
     unif_set(u_tcflip, p->tcflip.x, p->tcflip.y, 0, 0);
 
+    /* Depth test and write mask. A clear writes only the buffers it names. */
     int dfunc = p->depth_test ? p->depth_func : GPU_ALWAYS;
     int dwr = p->kind == PK_CLEAR
                   ? ((p->clear_mask & GL_COLOR_BUFFER_BIT ? GPU_WRITE_COLOR : 0) |
@@ -636,6 +660,7 @@ static void replay(const Packet *p, int scr_w, float eye) {
         C3D_DepthTest(p->depth_test, (GPU_TESTFUNC)dfunc, (GPU_WRITEMASK)dwr);
         s_rc.depth_test = p->depth_test, s_rc.depth_func = dfunc, s_rc.depth_wr = dwr;
     }
+    /* Z-buffer or W-buffer, see fill_common. */
     float ws = p->wbuf ? p->wscale : -1.0f;
     if (!s_rc.valid || s_rc.wbuf != p->wbuf || s_rc.wscale != ws) {
         C3D_DepthMap(!p->wbuf, ws, 0.0f);
@@ -655,6 +680,7 @@ static void replay(const Packet *p, int scr_w, float eye) {
     if (!s_rc.valid) C3D_AlphaTest(false, GPU_ALWAYS, 0);
     set_fog(p);
 
+    /* Texture and TexEnv stage 0: GL_MODULATE, or the plain vertex colour. */
     const GLTex *t = p->tex < MAX_TEXTURES ? &s_tex[p->tex] : NULL;
     bool textured = p->texturing && t && t->has_data;
     if (textured && s_rc.tex0 != &t->tex) {
@@ -676,6 +702,7 @@ static void replay(const Packet *p, int scr_w, float eye) {
     }
     s_rc.valid = true;
 
+    /* Vertex layout. */
     C3D_AttrInfo *ai = C3D_GetAttrInfo();
     AttrInfo_Init(ai);
     C3D_BufInfo *bi = C3D_GetBufInfo();
@@ -744,9 +771,10 @@ void gfxGL_SetBottomIdle(const char *t3x_path, int w, int h) {
     s_bound = keep;
 }
 
-/* Overlays: drawing the port's own screens (the bottom-screen logo, the controls menu) through
- * the GL layer in the middle of the game's frame. Everything the game can set is saved on
- * Begin and put back on End, so the game's next draw sees exactly the state it left. */
+/* Overlays: drawing the port's own screens (the bottom-screen logo, the Wireless panel, the
+ * steering meter) through the GL layer in the middle of the game's frame. Everything the game
+ * can set is saved on Begin and put back on End, so the game's next draw sees exactly the state
+ * it left. */
 typedef struct {
     GLuint bound;
     GLArray va, na, ta;
@@ -797,6 +825,8 @@ void gfxGL_OverlayBegin(GfxScreen screen) {
     s_ta.enabled = false;
 }
 
+/* Screen push: sends the game's own draws to the other screen for a while. Lighter than an
+ * overlay: only the screen, viewport, scissor and projection are saved. Does not nest. */
 static struct {
     GfxScreen screen;
     GLint vp[4], sc[4];
@@ -842,6 +872,7 @@ void gfxGL_OverlayEnd(void) {
     s_screen = s->screen;
 }
 
+/* A plain filled rectangle in the overlay's pixel coordinates. */
 void gfxGL_OverlayRect(float x, float y, float w, float h, float r, float g, float b, float a) {
     float v[8] = {x, y, x + w, y, x, y + h, x + w, y + h};
     bool tex = s_texturing, ta = s_ta.enabled;
@@ -855,6 +886,7 @@ void gfxGL_OverlayRect(float x, float y, float w, float h, float r, float g, flo
     s_ta.enabled = ta;
 }
 
+/* The logo picture on one screen. */
 static void draw_idle(GfxScreen screen) {
     float tc[8] = {0, 0, s_idle_u, 0, 0, s_idle_v, s_idle_u, s_idle_v}; /* y down: t = 0 on top */
     static const float pos_bottom[8] = {0, 0, 320, 0, 0, 240, 320, 240};
@@ -922,9 +954,6 @@ static void flush_game_vbs(void) {
     for (int j = 0; j < n; j++) svcFlushProcessDataCache(CUR_PROCESS_HANDLE, lo[j], hi[j] - lo[j]);
 }
 
-/* C3D_FrameBegin(SYNCDRAW) waits for the previous frame's GPU work with no time limit, so a
- * GPU fault freezes the console with nothing on screen and no log. Wait in steps instead and,
- * after 2 s, log the frame that never finished. */
 /* One frame's recorded draws, handed to the render thread. */
 typedef struct {
     const Packet *pk;
@@ -935,7 +964,7 @@ typedef struct {
     int copy_tex; /* glCopyTexImage2D of the frame before: texture to fill, 0 = none */
 } RenderJob;
 
-static RenderJob s_job, s_prev_job;
+static RenderJob s_job, s_prev_job; /* being built; submitted before it (for the hang log) */
 
 /* glCopyTexImage2D (the pause screen's backdrop: the game grabs the race picture once when
  * it pauses). The request made while recording frame N is carried out when frame N + 1 is
@@ -945,17 +974,21 @@ static RenderJob s_job, s_prev_job;
  * 8x8-tile layout as a texture: each 240-pixel tile row goes into a 256-texel texture row,
  * 400 rows into 512. The picture stays rotated as the framebuffer is (fill_common maps the
  * game's texture coordinates for such "transposed" textures). */
-static int s_copy_req, s_copy_prev;
+static int s_copy_req, s_copy_prev;   /* asked for in this frame; in the frame before */
 
 static void copy_top_to_texture(int id) {
     GLTex *t = &s_tex[id];
     if (!t->used || !t->has_data || !t->transposed) return;
+    /* One tile row is 8 pixel lines. GX dimensions are in 16-byte units: length, then gap. */
     const u32 fb_w = 240, fb_h = 400, line = fb_w * 8 * 4;
     GX_TextureCopy((u32 *)s_top_l->frameBuf.colorBuf, GX_BUFFER_DIM(line >> 4, 0),
                    (u32 *)t->tex.data, GX_BUFFER_DIM(line >> 4, (t->tex.width * 8 * 4 - line) >> 4),
                    fb_w * fb_h * 4, 8);
 }
 
+/* C3D_FrameBegin(SYNCDRAW) waits for the previous frame's GPU work with no time limit, so a
+ * GPU fault freezes the console with nothing on screen and no log. Wait in steps instead and,
+ * after 2 s, log the frame that never finished. */
 static void frame_begin_watchdog(void) {
     C3D_FrameSync();
     u32 t0 = sys_ms();
@@ -989,6 +1022,7 @@ static void render_frame(const RenderJob *j) {
     C3D_RenderTargetClear(s_bot, C3D_CLEAR_ALL, 0x000000FF, 0x00FFFFFF);
     if (iod > 0.0f) C3D_RenderTargetClear(s_top_r, C3D_CLEAR_ALL, 0x000000FF, 0x00FFFFFF);
     int draws = 0;
+    /* left eye (or the only picture), bottom screen, right eye */
     for (int pass = 0; pass < (iod > 0.0f ? 3 : 2); pass++) {
         GfxScreen want = pass == 1 ? GFX_SCREEN_BOTTOM : GFX_SCREEN_TOP;
         C3D_RenderTarget *rt = pass == 0 ? s_top_l : pass == 1 ? s_bot : s_top_r;
@@ -1023,10 +1057,10 @@ static void render_frame(const RenderJob *j) {
  * runs the game ticks of frame N + 1: three packet lists and vertex rings rotate (recording,
  * being built, on the GPU). New 3DS: core 2, which is the game's own. Old 3DS (or if core 2 is
  * refused): core 1, the system core, of which an application may use up to 80%. If neither
- * works the frame is built inline, as before. */
+ * works the frame is built on the main thread. */
 static Thread s_rthread;
 static LightEvent s_ev_go, s_ev_done;
-static volatile bool s_rquit, s_rbusy;
+static volatile bool s_rquit, s_rbusy; /* asked to stop; s_job is being built */
 static int s_rcore = -1;
 
 static void render_main(void *arg) {
@@ -1086,6 +1120,8 @@ static void render_thread_stop(void) {
     s_rthread = NULL;
 }
 
+/* Hands the recorded frame to the render thread. Waits for the frame before it first, so at
+ * most one frame is being built at a time. */
 void gfxGL_EndFrame(void) {
     if (s_idle_tex) {
         bool bottom = false;
@@ -1100,7 +1136,7 @@ void gfxGL_EndFrame(void) {
     s_sync_ms = 0;
     gfxGL_WaitIdle();
     s_job = (RenderJob){s_pk, s_npk, s_iod, s_plane, s_hud, s_frame, s_ring_off >> 10, s_copy_prev};
-    s_copy_prev = s_copy_req;
+    s_copy_prev = s_copy_req;   /* a copy asked for now runs when the next frame starts */
     s_copy_req = 0;
     if (s_rthread) {
         s_rbusy = true;
@@ -1112,6 +1148,7 @@ void gfxGL_EndFrame(void) {
 
 /* ------------------------------------------------------------------ packet capture */
 
+/* Next free packet with the current screen, viewport and scissor; NULL when the list is full. */
 static Packet *new_packet(int kind) {
     if (s_npk >= MAX_PACKETS) return NULL;
     Packet *p = &s_pk[s_npk++];
@@ -1165,6 +1202,7 @@ static void final_projection_(C3D_Mtx *out, const float *proj) {
     to_c3d(out, m);
 }
 
+/* Copies the current GL state into a packet, converted to what the PICA wants. */
 static void fill_common(Packet *p) {
     final_projection(&p->proj, s_m[1]);
     p->persp = s_m[1][11] != 0.0f;
@@ -1209,6 +1247,8 @@ static void fill_common(Packet *p) {
     bool lit = s_lighting && s_light0;
     p->lflag = FVec4_New(lit ? 1.0f : 0.0f, 0, 0, 0);
     if (lit) {
+        /* Material colour: the current colour with GL_COLOR_MATERIAL, else GL's default
+         * material. */
         const float *ma = s_colormat ? s_color : (const float[4]){0.2f, 0.2f, 0.2f, 1.0f};
         const float *md = s_colormat ? s_color : (const float[4]){0.8f, 0.8f, 0.8f, 1.0f};
         p->lamb = FVec4_New(s_model_amb[0] * ma[0] + s_light_amb[0] * ma[0],
@@ -1330,9 +1370,12 @@ static bool batch_draw(Packet *p, GPU_Primitive_t prim, GLint first, int count,
     return true;
 }
 
+/* While set, draws and clears are ignored (ticks whose picture is not shown). */
 static bool s_skip_draws;
 void gfxGL_SkipDraws(bool skip) { s_skip_draws = skip; }
 
+/* Records a draw. Vertices in linear memory with a layout the PICA can read are used in place;
+ * the rest is copied into the ring, small unlit draws through batch_draw. */
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (s_skip_draws) return;
     if (count <= 0 || !s_va.enabled || !s_va.ptr) return;
@@ -1459,6 +1502,7 @@ void glClear(GLbitfield mask) {
 
 /* ------------------------------------------------------------------ state */
 
+/* State flag of a glEnable capability; NULL (ignored) for those the game doesn't need here. */
 static bool *cap_ptr(GLenum cap) {
     switch (cap) {
     case GL_LIGHTING: return &s_lighting;
@@ -1623,6 +1667,7 @@ void glFogfv(GLenum pname, const GLfloat *v) {
 
 /* ------------------------------------------------------------------ textures */
 
+/* Gives out names from 1; 0 when all are in use, and calls on texture 0 do nothing. */
 void glGenTextures(GLsizei n, GLuint *out) {
     for (int k = 0; k < n; k++) {
         out[k] = 0;
@@ -1654,6 +1699,7 @@ void glBindTexture(GLenum target, GLuint id) {
     s_bound = id < MAX_TEXTURES ? id : 0;
 }
 
+/* Filter and wrap can be set before the image is there: applied again after each upload. */
 static void apply_params(GLTex *t) {
     if (!t->has_data) return;
     C3D_TexSetFilter(&t->tex, t->mag, t->min);
@@ -1668,6 +1714,8 @@ static GPU_TEXTURE_WRAP_PARAM wrap_mode(GLint v) {
     }
 }
 
+/* There are no mipmaps: the mipmap filters fall back to their plain versions, and
+ * GL_GENERATE_MIPMAP is ignored. */
 void glTexParameteri(GLenum target, GLenum pname, GLint v) {
     (void)target;
     GLTex *t = &s_tex[s_bound];
@@ -1691,6 +1739,8 @@ static inline u32 morton8(u32 x, u32 y) {
     return (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3;
 }
 
+/* Uploads RGBA8 or RGBA4444 pixels, or makes a black texture when pixels is NULL. The data is
+ * reordered into the PICA's 8x8 tiles. */
 void glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border,
                   GLenum fmt, GLenum type, const GLvoid *pixels) {
     (void)target; (void)ifmt; (void)border; (void)fmt;
@@ -1720,7 +1770,7 @@ void glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, 
                 } else {
                     const u8 *c = (const u8 *)pixels + (y * w + x) * 4;
                     u8 *o = dst + idx * 4;
-                    o[0] = c[3]; o[1] = c[2]; o[2] = c[1]; o[3] = c[0];
+                    o[0] = c[3]; o[1] = c[2]; o[2] = c[1]; o[3] = c[0]; /* A B G R */
                 }
             }
         }
@@ -1729,6 +1779,7 @@ void glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, 
     apply_params(t);
 }
 
+/* Loads a .t3x into the bound texture and queues its move to VRAM. w, h: its padded size. */
 bool glTexImageT3X(const char *path, int *w, int *h) {
     GLTex *t = &s_tex[s_bound];
     if (!s_bound || !t->used) return false;

@@ -35,7 +35,7 @@ import relabel_buttons  # noqa: E402
 import smd_dedupe  # noqa: E402
 import make_menu_props  # noqa: E402
 
-IMG_LO, IMG_HI = 0x3B000, 0x8C000
+IMG_LO, IMG_HI = 0x3B000, 0x8C000    # iOS addresses ios_image.bin covers
 
 
 def write_image(binpath, out):
@@ -43,6 +43,8 @@ def write_image(binpath, out):
     import struct
     d = open(binpath, "rb").read()
     img = bytearray(IMG_HI - IMG_LO)
+    # Mach-O: 28-byte header, then load commands; an LC_SEGMENT's 68-byte section entries
+    # follow its 56-byte command.
     ncmds = struct.unpack_from("<I", d, 16)[0]
     off = 28
     for _ in range(ncmds):
@@ -105,6 +107,7 @@ def main():
     manifest = []
     counts = {}
     props = os.path.join(root, "build", "menu_props")
+    # make_menu_props parses sys.argv itself; ours has been read by now
     sys.argv = [sys.argv[0], "--out", props]
     make_menu_props.main()
     a.extra += [os.path.join(props, n) for n in sorted(os.listdir(props))]
@@ -115,6 +118,7 @@ def main():
     else:
         print("note: %s missing (run tools/make_help_pages.py): iPhone help pages" % help_dir)
     with tempfile.TemporaryDirectory() as tmp:
+        # an extra file replaces the bundle's file of the same name (help pages)
         extra = {os.path.basename(p): p for p in a.extra if os.path.exists(p)}
         for p in a.extra:
             if not os.path.exists(p):
@@ -144,6 +148,7 @@ def main():
                 continue  # the .bin carries the same mesh
             elif ext == ".bin" and open(src, "rb").read(3) == b"SMD":
                 data = open(src, "rb").read()
+                # a car's parts drawn before this one, which hide its coplanar triangles too
                 earlier = []
                 for part, before in (("_access", ("_body",)), ("_window", ("_body", "_access"))):
                     if base.startswith("car_") and base.endswith(part):
@@ -158,6 +163,7 @@ def main():
             else:
                 shutil.copyfile(src, os.path.join(a.out, name))
                 counts[ext] = counts.get(ext, 0) + 1
+    # the original sizes: the GL layer scales texture coordinates of padded images by them
     with open(os.path.join(a.out, "textures.txt"), "w", newline="\n") as f:
         f.write("\n".join(manifest) + "\n")
     total = sum(os.path.getsize(os.path.join(a.out, n)) for n in os.listdir(a.out))

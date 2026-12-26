@@ -11,6 +11,10 @@ param(
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Out) | Out-Null
 
+# WASAPI through COM. The interfaces list every method up to the last one used, because the order
+# is the vtable. Record() opens the default output in shared loopback mode with a 1 s buffer
+# (10000000 x 100 ns), polls it every 10 ms and writes the WAV at the end. The zero padding for
+# silence stays 4800 frames (0.1 s at 48 kHz) behind the clock, so late packets still fit.
 Add-Type @"
 using System;
 using System.IO;

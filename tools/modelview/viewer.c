@@ -14,11 +14,13 @@ static const char *const k_models[] = {
 };
 #define NMODELS (int)(sizeof k_models / sizeof k_models[0])
 
-static int s_cur = -1, s_count;
-static void *s_verts;
+static int s_cur = -1, s_count;                     /* model shown, its vertex count */
+static void *s_verts;                               /* the whole .bin, in linear memory */
 static GLuint s_tex, s_font;
-static float s_yaw, s_pitch = 20, s_dist = 60;
+static float s_yaw, s_pitch = 20, s_dist = 60;      /* degrees, model units */
 
+/* Load model idx: its .bin stays as it is in linear memory, where the GPU reads the vertices
+ * directly (docs/formats/models.md: vertex count at 0x1C). */
 static void load(int idx) {
     char path[128];
     if (s_verts) gfxGL_LinearFree(s_verts);
@@ -41,6 +43,7 @@ static void load(int idx) {
     sys_log("model %s: %d verts", k_models[idx], s_count);
 }
 
+/* app_init / app_tick / app_exit: the same hooks the game provides to the system layer. */
 void app_init(void) {
     glGenTextures(1, &s_tex);
     glGenTextures(1, &s_font);
@@ -63,6 +66,7 @@ void app_tick(bool render) {
     s_pitch += cp.dy / 80.0f;
     if (held & KEY_UP) s_dist *= 0.98f;
     if (held & KEY_DOWN) s_dist *= 1.02f;
+    /* 3D depth follows the slider */
     gfxGL_SetStereo(osGet3DSliderState() * 0.1f);
     if (!render) return;
 
@@ -106,6 +110,7 @@ void app_tick(bool render) {
     glColor4f(1, 1, 1, 1);
     glBindTexture(GL_TEXTURE_2D, s_tex);
     if (s_verts) {
+        /* 36-byte vertices from 0x60: bone index (skipped), position, normal, uv */
         u8 *v = (u8 *)s_verts + 0x64;
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_NORMAL_ARRAY);

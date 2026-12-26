@@ -8,7 +8,7 @@ leaving out the executable, nibs, launch images, code signature and the store me
 (iTunesMetadata.plist holds account details and is never extracted). The executable's
 armv7 slice is written separately to <out>/bin/3d_pixel_racing.armv7 for Ghidra.
 
-Later steps (romfs conversion) live in tools/build_romfs.py once the formats are known.
+tools/build_romfs.py turns the result into the 3DS RomFS.
 """
 import argparse
 import glob
@@ -27,6 +27,7 @@ CPU_ARM = 12
 SUBTYPE_ARMV7 = 9
 
 
+# The armv7 slice of a universal (fat) Mach-O.
 def thin_armv7(fat: bytes) -> bytes:
     magic, n = struct.unpack(">II", fat[:8])
     if magic != 0xCAFEBABE:

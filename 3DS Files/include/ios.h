@@ -1,4 +1,4 @@
-/* Shared base for the translated iOS game code (src/game/ *.c).
+/* Shared base for the translated iOS game code (source/game/ *.c).
  *
  * MEMORY IMAGE. The iOS binary keeps all game state in fixed globals. They are not given C
  * names here: the translation addresses them through an image of the iOS address range
@@ -65,9 +65,9 @@ static inline uint32_t f2u(float f) { union { uint32_t u; float f; } c = {.f = f
 typedef float Mtx34[3][4];
 typedef struct { float x, y, z; } Vec3;
 
-/* Platform services the game calls instead of iOS frameworks (src/platform). */
-void ios_image_init(void);              /* game_main.c */
-void *ios_alloc(uint32_t size);         /* linear (GPU-readable) heap; CxAlloc32Mem1 */
+/* Platform services the game calls instead of iOS frameworks (game_main.c). */
+void ios_image_init(void);              /* loads the memory image */
+void *ios_alloc(uint32_t size);         /* CxAlloc32Mem1; zero-filled, GPU-readable up to 1 MB */
 void ios_free(void *p);
 /* Path of a bundle resource: "foo.png" -> "romfs:/foo.t3x" (textures) or "romfs:/foo". */
 const char *ios_res_path(const char *name, char *buf, int bufsize);

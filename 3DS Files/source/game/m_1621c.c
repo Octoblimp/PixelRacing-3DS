@@ -1,18 +1,23 @@
 /* Track cell renderer: draws one 812 x 812 cell of the track grid. [0x1621c, 0x1c7c0)
  *
- * Track maps (byte grids, row stride 20, index x * 20 + y):
- *   0x44000  height (units of 100)       0x44800  tile type (0 flat, 1..6 slopes, 7/8 ramps,
- *   0x44400  object id (0 none)                    9/10 water, 11 = override from 0x3fab8)
- *   0x46400  level / section number
- *   0x45000  u32 terrain colour (row stride 0x50)
- *   0x42968, 0x42fa8  per-cell f32 (row stride 0x50): object height / velocity
+ * Track maps (byte grids, row stride 20, index x * 20 + y; map y is world z):
+ *   0x44000  height (units of 100)
+ *   0x44400  object id (0 none)
+ *   0x44800  tile type: 0 no road, 1 straight along y, 2 straight along x, 3..6 corners, 7/8
+ *            bridge crossings (two decks), 9/10 water, 11 = plain floor when the menu scene is
+ *            shown (0x3fab8)
+ *   0x46400  level / section number: place of the tile on the racing line
+ *   0x45000  u32 road colour (row stride 0x50)
+ *   0x42968, 0x42fa8  per-cell f32 (row stride 0x50): height / vertical speed of a flying object
  * Height and tile reads clamp the cell to [0, max] (max x 0x3f8a4, max y 0x3f8a0); object and
  * level reads return 0 outside the map.
  *
- * Tables: 0x47770 int[] ground model slots, 0x47454 int[] object/wall model slots (+20 = far LOD),
- * 0x473b4 int[] object id -> object kind. Current model pointers: 0x47f90 (ground), 0x473b0
- * (objects and walls).
- */
+ * Tables: 0x47770 int[] ground model/texture slots (by tile type; 8 water, 9 pit road), 0x47454
+ * int[] object/wall model slots (+20 = far LOD), 0x473b4 int[] object id -> object kind. Current
+ * model pointers: 0x47f90 (ground), 0x473b0 (objects and walls).
+ * Weather levels, 0..10: 0x3ea00 night, 0x3e9f4 fog, 0x3ea0c rain, 0x3ea18 snow. 0x5c168 is a
+ * slowly growing angle that drives the animations.
+ * "last sections" = the pit area, the last two tiles of the line when pit stops are on. */
 #include "ios.h"
 
 #define P2I(p) ((int)(intptr_t)(p))
@@ -30,11 +35,12 @@ typedef struct {
     float hf;       /* cell height */
     int type;       /* tile type */
     int lv;         /* level-map value of the cell */
-    int last;       /* 0x3f8e0 set and the cell is in the last section(s) */
+    int last;       /* 0x3f8e0 set and the cell is in the last section(s): pit area */
 } m1621c_cell;
 
 /* ---- map access ---------------------------------------------------------------------------- */
 
+/* Clamp a cell coordinate to the map (x, then y). */
 static int m1621c_cx(int x)
 {
     if (x < 0)
@@ -66,7 +72,7 @@ static int m1621c_tile(int x, int y)
     return G_U8(0x44800u + m1621c_cx(x) * 20 + m1621c_cy(y));
 }
 
-/* Terrain colour (clamped). */
+/* Road colour (clamped). */
 static uint32_t m1621c_tcol(int x, int y)
 {
     return G_U32(0x45000u + m1621c_cx(x) * 0x50 + m1621c_cy(y) * 4);
@@ -88,6 +94,7 @@ static int m1621c_obj(int x, int y)
     return G_U8(0x44400u + x * 20 + y);
 }
 
+/* What an object id is; the kinds are listed in m1621c_object. */
 static int m1621c_objkind(int id)
 {
     return G_S32(0x473b4u + id * 4);
@@ -95,6 +102,7 @@ static int m1621c_objkind(int id)
 
 /* ---- model helpers ------------------------------------------------------------------------- */
 
+/* Reset a model's 3x3 matrix (scale and shear) to identity. */
 static void m1621c_ident(uint8_t *m)
 {
     AT_F32(m, 0x288) = 1.0f;
@@ -108,6 +116,7 @@ static void m1621c_ident(uint8_t *m)
     AT_F32(m, 0x2a8) = 1.0f;
 }
 
+/* Set a model's rotation, degrees. */
 static void m1621c_rot(uint8_t *m, float x, float y, float z)
 {
     AT_F32(m, 0x27c) = x;
@@ -125,7 +134,8 @@ static void m1621c_color(uint32_t c)
     fn_00004fb4(c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, c >> 24);
 }
 
-/* Terrain colour scaled by the light factor 0x3fac8, alpha from 0x3facc. */
+/* Road colour darkened by rain (0x3fac8); snow makes it see-through (alpha 0x3facc) so that the
+ * ground below shows. */
 static void m1621c_color_lit(uint32_t c)
 {
     float k = G_F32(0x3fac8);
@@ -159,7 +169,7 @@ static void m1621c_slope(int type, int x, int y, int h, float *dh, float *s1, fl
     fn_0001ce34(type, x, y, h, dh, s1, s2);
 }
 
-/* fn_0001da58: spawns a particle at world position pos for camera cam into slot out. */
+/* fn_0001da58: projects world position pos onto the screen of camera cam; out = x, y, depth. */
 static void m1621c_spawn(int cam, float *pos, float *out)
 {
     fn_0001da58(cam, pos, out);
@@ -167,6 +177,8 @@ static void m1621c_spawn(int cam, float *pos, float *out)
 
 /* ---- pass 1: ground -------------------------------------------------------------------------- */
 
+/* Ground and road of the cell. A road tile is drawn as two layers on the same model: the plain
+ * ground without depth write, then the road texture over it. */
 static void m1621c_ground(const m1621c_cell *c)
 {
     int *tab = (int *)G(0x47770);
@@ -192,6 +204,7 @@ static void m1621c_ground(const m1621c_cell *c)
         m = fn_00038818(tab[0]);
         G_PTR(0x47f90) = m;
         AT_F32(m, 0x280) = 0.0f;
+        /* The corners share one texture, so they only differ in their turn. */
         if (type == 2 || type == 4)
             AT_F32(m, 0x280) = -90.0f;
         else if (type == 6)
@@ -205,6 +218,7 @@ static void m1621c_ground(const m1621c_cell *c)
             hi = (int)m1621c_h(cx, cy);
         m1621c_slope(type, cx, cy, hi, &dh, &s1, &s2);
         y = AT_F32(m, 0x2ac) + (float)hi * 100.0f + dh * 0.5f;
+        /* Slope of the tile, as a shear of the flat model. */
         if (type == 2) {
             AT_F32(m, 0x2a4) = -s1;
             AT_F32(m, 0x28c) = -s2;
@@ -223,13 +237,13 @@ static void m1621c_ground(const m1621c_cell *c)
         AT_F32(m, 0x274) = y;
         m1621c_draw(tab[0], type == 11 ? tab[11] : tab[0], G_S32(0x3ea24));
         if (slope) {
-            /* slope overlay */
+            /* road layer */
             fn_000042b0(1, 0x201, 1);
             m1621c_color_lit(m1621c_tcol(cx, cy));
             model2 = tab[type];
             if (!G_U8(0x3fab8) && G_S32(0x3f8e0) != 0 && (unsigned)(type - 1) < 2 &&
                 c->lv >= G_S32(0x3f948) - 1) {
-                /* finish-section arrows, turned by the race direction */
+                /* pit area: the pit road texture, turned by the race direction */
                 model2 = tab[9];
                 AT_F32(m, 0x280) += (float)(G_S32(0x3e9d0) * 90 - 90);
                 if (G_S32(0x3e9d0) == -1) {
@@ -249,7 +263,7 @@ static void m1621c_ground(const m1621c_cell *c)
         break;
     }
 
-    case 7: /* ramp along x */
+    case 7: /* bridge crossing: upper deck along y, lower road along x */
         m = fn_00038818(tab[0]);
         G_PTR(0x47f90) = m;
         AT_F32(m, 0x280) = 0.0f;
@@ -267,6 +281,7 @@ static void m1621c_ground(const m1621c_cell *c)
         fn_000042b0(1, 0x201, 1);
         m1621c_draw(tab[0], tab[1], G_S32(0x3ea24));
 
+        /* Underside of the bridge: the same tile turned over, unlit. */
         saved = G_U8(0x48294);
         fn_00038a78(1);
         fn_00038a88(1);
@@ -280,6 +295,8 @@ static void m1621c_ground(const m1621c_cell *c)
         m1621c_draw(tab[0], tab[7], G_S32(0x3ea24));
         glEnable(GL_LIGHTING);
 
+        /* Lower road, at the height of the x neighbour. Half as bright, being in the bridge's
+         * shadow, except at night. */
         m1621c_rot(m, 0.0f, 0.0f, 0.0f);
         AT_F32(m, 0x270) = c->px;
         AT_F32(m, 0x278) = c->pz;
@@ -316,7 +333,7 @@ static void m1621c_ground(const m1621c_cell *c)
         fn_00004fb4(0xff, 0xff, 0xff, 0xff);
         break;
 
-    case 8: /* ramp along y */
+    case 8: /* the same with the upper deck along x and the lower road along y */
         m = fn_00038818(tab[0]);
         G_PTR(0x47f90) = m;
         m1621c_rot(m, 0.0f, 0.0f, 0.0f);
@@ -335,6 +352,7 @@ static void m1621c_ground(const m1621c_cell *c)
         AT_F32(m, 0x280) = -90.0f;
         m1621c_draw(tab[0], tab[2], 2);
 
+        /* Underside of the bridge. */
         saved = G_U8(0x48294);
         fn_00038a78(1);
         fn_00038a88(1);
@@ -349,6 +367,7 @@ static void m1621c_ground(const m1621c_cell *c)
         m1621c_draw(tab[0], tab[7], 2);
         glEnable(GL_LIGHTING);
 
+        /* Lower road, in the shadow. */
         m1621c_rot(m, 0.0f, 0.0f, 0.0f);
         AT_F32(m, 0x270) = c->px;
         AT_F32(m, 0x278) = c->pz;
@@ -389,8 +408,8 @@ static void m1621c_ground(const m1621c_cell *c)
 
 /* ---- pass 2: walls and rails ----------------------------------------------------------------- */
 
-/* Wall model: near LOD when close, outside the last sections and the neighbour (lx, ly) is not
- * in the last sections either; else the far LOD (+20). */
+/* Wall model: near LOD when close and neither this cell nor the neighbour (lx, ly) is in the
+ * last sections; else the far LOD (+20). */
 static int m1621c_wall_model(const m1621c_cell *c, int lx, int ly)
 {
     int *t454 = (int *)G(0x47454);
@@ -427,9 +446,9 @@ static int m1621c_rail(const m1621c_cell *c, float hi, float side, float shear, 
     return 0;
 }
 
-/* Vertical side wall toward the neighbour (nx, ny). On a ramp (edge) the wall uses model
- * [1] scaled to half the height difference ha - hb; otherwise it fills from the neighbour's
- * height up to this cell's. */
+/* Vertical side wall toward the neighbour (nx, ny). On a bridge (edge) it is the wall under the
+ * upper deck, model [1] scaled to the height difference ha - hb; otherwise it fills from the
+ * neighbour's height up to this cell's. */
 static void m1621c_side(const m1621c_cell *c, int nx, int ny, int edge, float ha, float hb,
                         float x, float z, float yaw)
 {
@@ -464,6 +483,8 @@ static void m1621c_side(const m1621c_cell *c, int nx, int ny, int edge, float ha
         m1621c_draw(slot, -1, 2);
 }
 
+/* Walls of the cell: only the sides that face the camera (sign of dx, dy) and drop to a lower
+ * neighbour. */
 static void m1621c_walls(const m1621c_cell *c)
 {
     int cx = c->cx, cy = c->cy, type = c->type, dx = c->dx, dy = c->dy;
@@ -532,7 +553,8 @@ static void m1621c_walls(const m1621c_cell *c)
         }
     }
 
-    /* side walls down to lower neighbours; slopes only next to a matching ramp */
+    /* Side walls down to lower neighbours. None where the road leaves the tile, unless it runs
+     * onto a bridge there. The bit masks are the tile types open to that side. */
     if (!skip_xn && !(type < 7 && ((1 << type) & 0x64) && m1621c_tile(cx - 1, cy) != 8) &&
         (dx > 0 || (type == 7 && dx >= 0)) && (m1621c_h(cx - 1, cy) < hf || type == 7))
         m1621c_side(c, cx - 1, cy, type == 7, m1621c_h(cx, cy + 1), m1621c_h(cx - 1, cy),
@@ -553,7 +575,7 @@ static void m1621c_walls(const m1621c_cell *c)
     m1621c_color(G_U32(0x3eb94));
 }
 
-/* ---- pass 3: objects, finish arrows, water --------------------------------------------------- */
+/* ---- pass 3: objects, pit crew, water -------------------------------------------------------- */
 
 /* fn_0000d800: ground height under (x, y, z) (no car). */
 static float m1621c_groundh(float x, float y, float z, int *out)
@@ -561,6 +583,7 @@ static float m1621c_groundh(float x, float y, float z, int *out)
     return fn_0000d800(-1, x, y, z, out);
 }
 
+/* View matrix of the current camera. */
 static void *m1621c_cam_mtx(void)
 {
     return (uint8_t *)G(0x46fa0) + G_S32(0x470d4) * 0x30;
@@ -578,8 +601,8 @@ static uint8_t *m1621c_place(const m1621c_cell *c, int slot)
     return m;
 }
 
-/* Kinds 4 and 12: a model swinging on a circle (sheared, height scaled by 3 / (k + 2)),
- * tinted with the cell's object colour. */
+/* Kinds 4 and 12: trees swaying in the wind (sheared, stronger with rain, height scaled by 3 /
+ * (k + 2)), tinted with the cell's tree colour. */
 static void m1621c_swing(const m1621c_cell *c, int slot, int k, int lift)
 {
     int a = (int)(G_F32(0x5c168) * 20.0f + (float)(k * 45));
@@ -606,7 +629,8 @@ static void m1621c_swing(const m1621c_cell *c, int slot, int k, int lift)
     fn_00004fb4(col & 0xff, (col >> 8) & 0xff, (col >> 16) & 0xff, 0xff);
 }
 
-/* Kind 7: fence pieces along the low edges of a slope (sheared by the slope terms). */
+/* Kind 7: fences along the closed sides of a road tile, where the neighbour is not higher
+ * (sheared by the slope terms). */
 static void m1621c_fence(const m1621c_cell *c, int slot)
 {
     int cx = c->cx, cy = c->cy;
@@ -734,8 +758,9 @@ static void m1621c_fence(const m1621c_cell *c, int slot)
     }
 }
 
-/* Kinds 2 and 3: a model circling over the cell whose height (0x42968) follows the ground with
- * a velocity (0x42fa8). Returns the LOD index it picked from its own view depth. */
+/* Kinds 2 and 3: birds and a plane circling around the cell, two tiles out. Their height
+ * (0x42968) follows the ground with a speed (0x42fa8). Returns the LOD index it picked from its
+ * own view depth. */
 static int m1621c_hopper(const m1621c_cell *c, int v, int k, int kind)
 {
     int *t454 = (int *)G(0x47454);
@@ -767,7 +792,8 @@ static int m1621c_hopper(const m1621c_cell *c, int v, int k, int kind)
     r = AT_F32(m, 0x280) * M1621C_DEG;
 
     if (kind == 2) {
-        /* bouncing: falls back, kicked up while below the ground + clearance */
+        /* birds: sink until they are too low, then flap their way up; the flap is the model
+         * turned over for some of the frames */
         float vel, off;
         g = m1621c_groundh(p[0] + sinf(r) * M1621C_TILE, p[1], p[2] + cosf(r) * M1621C_TILE,
                            &scratch);
@@ -796,7 +822,7 @@ static int m1621c_hopper(const m1621c_cell *c, int v, int k, int kind)
         AT_F32(m, 0x274) = *hp + off;
         AT_F32(m, 0x27c) = 5.0f;
     } else {
-        /* hovering: eases up toward the ground ahead + clearance, sinks slowly when above */
+        /* plane: eases up toward the ground two tiles ahead + clearance, sinks slowly when above */
         float sn = sinf(r), cs = cosf(r), lift, ahead;
         g = m1621c_groundh(p[0] + (sn * M1621C_TILE + sn * M1621C_TILE), p[1],
                            p[2] + (cs * M1621C_TILE + cs * M1621C_TILE), &scratch);
@@ -819,8 +845,9 @@ static int m1621c_hopper(const m1621c_cell *c, int v, int k, int kind)
     return idx;
 }
 
-/* Kind 10: a model plus two copies of model 0x8a spinning above it (the rotation-order bytes
- * at 0x42760/0x42764/0x42768 are switched from Z, Y, X to Y, X, Z for them). */
+/* Kind 10: windmill. The mill, then its blades (model 0x8a) twice, front and back, turning (the
+ * rotation-order bytes at 0x42760/0x42764/0x42768 are switched from Z, Y, X to Y, X, Z for
+ * them). */
 static void m1621c_spinner(const m1621c_cell *c, int slot)
 {
     uint8_t *m = m1621c_place(c, slot);
@@ -850,7 +877,8 @@ static void m1621c_spinner(const m1621c_cell *c, int slot)
     G_U8(0x42768) = 'X';
 }
 
-/* Kinds 6 and 11: face the race direction (0x3e9d0 = +1 / -1) on straight slopes. */
+/* Kinds 6 and 11: face the race direction (0x3e9d0 = +1 / -1) on straights. shift moves it to
+ * the edge of the tile where the cars come in. */
 static void m1621c_face_dir(const m1621c_cell *c, uint8_t *m, int shift)
 {
     int dir = G_S32(0x3e9d0);
@@ -874,6 +902,7 @@ static void m1621c_object(m1621c_cell *c, int v)
     int idx = v, kind, k, a, saved;
     uint8_t *m;
 
+    /* Low-detail model beyond 2000 units; the attract race always uses the detailed ones. */
     if (!(G_U8(0x3f928) & 1) && c->dist > 2000.0f)
         idx = v + 20;
     kind = m1621c_objkind(idx);
@@ -883,18 +912,18 @@ static void m1621c_object(m1621c_cell *c, int v)
         case 0: /* static */
             m1621c_place(c, t454[idx]);
             break;
-        case 1: /* wobbling */
+        case 1: /* wobbling, more in the rain */
             a = (int)(G_F32(0x5c168) * 10.0f + (float)(k * 30));
             m = m1621c_place(c, t454[idx]);
             AT_F32(m, 0x27c) =
                 (G_F32(0x3ea0c) / 3.0f + 3.0f) * sinf((float)(a * k) * M1621C_DEG);
             AT_F32(m, 0x284) = (G_F32(0x3ea0c) / 3.0f + 3.0f) * cosf((float)a * M1621C_DEG);
             break;
-        case 2: /* bouncing */
-        case 3: /* hovering */
+        case 2: /* birds */
+        case 3: /* plane */
             idx = m1621c_hopper(c, v, k, kind);
             break;
-        case 4: /* swinging */
+        case 4: /* swaying tree */
             m1621c_swing(c, t454[idx], k, 0);
             break;
         case 5: /* turned by k, every other one tinted yellow */
@@ -911,14 +940,14 @@ static void m1621c_object(m1621c_cell *c, int v)
                 break;
             }
             break;
-        case 6: /* at the slope edge, facing the race direction */
+        case 6: /* start gate at the tile's edge, facing the race direction */
             m = m1621c_place(c, t454[idx]);
             m1621c_face_dir(c, m, 1);
             break;
         case 7: /* fences */
             m1621c_fence(c, t454[idx]);
             break;
-        case 8: /* light source: drawn unlit and without fog (glow in the effects pass) */
+        case 8: /* street lamp: unlit and without fog (its glow is in the effects pass) */
             saved = G_U8(0x48294);
             fn_00038a78(1);
             fn_00038a88(1);
@@ -933,7 +962,7 @@ static void m1621c_object(m1621c_cell *c, int v)
             fn_00038a78(saved);
             fn_00038a88(saved);
             break;
-        case 9: /* pair of posts on both x edges */
+        case 9: /* level crossing: one half on each x edge */
             m = fn_00038818(t454[idx]);
             G_PTR(0x473b0) = m;
             if ((unsigned)(type - 7) < 2)
@@ -945,14 +974,14 @@ static void m1621c_object(m1621c_cell *c, int v)
             AT_F32(m, 0x270) = c->px + M1621C_HALF;
             m1621c_draw(t454[idx], -1, 2);
             break;
-        case 10:
+        case 10: /* windmill */
             m1621c_spinner(c, t454[idx]);
             break;
         case 11: /* faces the race direction, no shift */
             m = m1621c_place(c, t454[idx]);
             m1621c_face_dir(c, m, 0);
             break;
-        case 12: /* swinging, lifted, drawn here */
+        case 12: /* swaying tree, slightly raised, drawn here */
             m1621c_swing(c, t454[idx], k, 1);
             m1621c_draw(t454[idx], -1, 2);
             break;
@@ -972,7 +1001,7 @@ static void m1621c_object(m1621c_cell *c, int v)
         }
     }
 
-    /* common draw (kinds 7..10 and 12 drew themselves; kind 6 is hidden in one mode) */
+    /* common draw (kinds 7..10 and 12 drew themselves; there is no start gate in Hot Pursuit) */
     if ((unsigned)(kind - 7) >= 2 && kind != 9 && kind != 10 && kind != 12 &&
         (kind != 6 || G_S32(0x3f9dc) != G_S32(0x3ebe4)))
         m1621c_draw(t454[idx], -1, 2);
@@ -981,8 +1010,8 @@ static void m1621c_object(m1621c_cell *c, int v)
     G_S32(0x3f930)++;
 }
 
-/* Finish-section markers on straight slopes (fn_0000fb78 gives two points per marker,
- * fn_0001d388 draws it). */
+/* Pit crews at the pit boxes of this tile: fn_0000fb78 gives a box's offset and rotation,
+ * fn_0001d388 draws its crew. Boxes 0/1 are on the last tile, 2/3 on the one before. */
 static void m1621c_arrows(const m1621c_cell *c)
 {
     int cnt = G_S32(0x3f948);
@@ -1012,7 +1041,8 @@ static void m1621c_arrows(const m1621c_cell *c)
     } while (i != stop);
 }
 
-/* Water tiles (9, 10): rippling surface, faded with distance, with random splashes. */
+/* Water tiles (9, 10): rippling surface, faded with distance, with random sparkles. Type 9
+ * stands 50 above the tile, 10 just below it. */
 static void m1621c_water(const m1621c_cell *c)
 {
     int slot = ((int *)G(0x47770))[8];
@@ -1060,7 +1090,8 @@ static void m1621c_water(const m1621c_cell *c)
     m1621c_color(G_U32(0x3eb94));
 
     if (fn_00004400(10) > 7) {
-        /* splash particle somewhere on the tile, if at mid distance */
+        /* a sparkle somewhere on the tile, if at mid distance: its screen position goes into the
+         * list at 0x479a0 (25 at most), which is drawn after the scene */
         p[0] = AT_F32(m, 0x270) + ((float)fn_00004400(0x32c) + -M1621C_HALF);
         p[1] = AT_F32(m, 0x274);
         p[2] = AT_F32(m, 0x278) + ((float)fn_00004400(0x32c) + -M1621C_HALF);
@@ -1074,6 +1105,7 @@ static void m1621c_water(const m1621c_cell *c)
     }
 }
 
+/* Pass 3. */
 static void m1621c_objects(m1621c_cell *c)
 {
     int v;
@@ -1105,12 +1137,13 @@ static void m1621c_glow(uint8_t *g, float x, float y, float z)
     m1621c_draw(0x84, -1, 2);
 }
 
+/* Pass 4: clouds, and the glow of the street lamps at night. */
 static void m1621c_effects(const m1621c_cell *c)
 {
     int cx = c->cx, cy = c->cy, s = cx + cy, v;
 
-    /* every 5th diagonal: a slowly turning model 0x83 high above the track, pulsing in width,
-     * faded in with distance (clouds?) */
+    /* every 5th diagonal: a cloud (model 0x83) high above the track, turning slowly, pulsing in
+     * width, faded in with distance, darker at night and in rain */
     if (s % 5 == 0) {
         uint8_t *m = fn_00038818(0x83);
         float ang = (float)((s % 4) * 90) + G_F32(0x5c168);
@@ -1140,7 +1173,7 @@ static void m1621c_effects(const m1621c_cell *c)
         m1621c_color(G_U32(0x3eb94));
     }
 
-    /* light level above 4: glow sprites on both sides of a kind-8 object (lamp) */
+    /* dark enough (night above 4): glow sprites on both lamps of a kind-8 object */
     if (G_F32(0x3ea00) > 4.0f) {
         v = m1621c_obj(cx, cy);
         if (v != 0 && m1621c_objkind(v) == 8) {
@@ -1171,6 +1204,9 @@ static void m1621c_effects(const m1621c_cell *c)
 
 /* ---- pass 5: lamp light on the ground ------------------------------------------------------- */
 
+/* Pools of light at night: under street lamps, and three in a row on the lower road of a bridge
+ * while the camera is down there. pass_shadow is the flag of this pass; bridges are also done
+ * with the ground pass. */
 static void m1621c_lamplight(const m1621c_cell *c, int pass_ground, int pass_shadow)
 {
     int ramp = (unsigned)(c->type - 7) < 2;
@@ -1190,7 +1226,7 @@ static void m1621c_lamplight(const m1621c_cell *c, int pass_ground, int pass_sha
     m = fn_00038818(0x81);
     m1621c_fog(-1.0f);
     AT_F32(m, 0x274) = AT_F32(m, 0x2ac) + c->hf * 100.0f + 2.0f;
-    fn_000042b0(0, 0x201, 1);
+    fn_000042b0(0, 0x201, 1); /* no depth test */
     switch (c->type) {
     case 1:
         AT_F32(m, 0x288) = 1.0f;
@@ -1274,7 +1310,8 @@ void fn_0001621c(int dx, int dy, int pass_ground, int pass_walls, int pass_objec
     pos[1] = 0.0f;
     pos[2] = c.pz;
 
-    /* cull; tall objects (kinds 2, 3) widen the near limit */
+    /* Cull. Kinds 2 and 3 fly up to two tiles away from their cell, so they widen the near
+     * limit. */
     zmin = -M1621C_HALF;
     v = m1621c_obj(c.cx, c.cy);
     if (v != 0 && (unsigned)(m1621c_objkind(v) - 2) <= 1)
@@ -1283,6 +1320,7 @@ void fn_0001621c(int dx, int dy, int pass_ground, int pass_walls, int pass_objec
                        G_F32(0x3e9c4) + M1621C_HALF) != 1)
         return;
 
+    /* With split screens the lower-detail models start closer. */
     fn_00037fe8(m1621c_cam_mtx(), pos, out);
     lod = G_S32(0x3e9c0) < 2 ? 0.0f : (float)(G_S32(0x3e9c0) * 250 - 500);
     c.hf = m1621c_h(c.cx, c.cy);
