@@ -24,6 +24,13 @@
 #define SETUP(i) ((uint8_t *)G(0x47544) + (i) * 0x18)
 #define CAR(i) ((uint8_t *)G(0x48ae0) + (i) * 0x678)
 
+/* What a host publishes, and what a console must see before it joins. Raise WIRELESS_VERSION when
+ * the messages or anything that affects the race itself changes: lockstep needs the same game on
+ * every console. 1.0.0 and 1.0.1 are version 1 but join without looking, so also change the
+ * passphrase in net_uds.c on the first raise: that keeps them out. */
+#define WIRELESS_VERSION 1
+static const uint8_t k_app[4] = {'P', 'X', 'R', WIRELESS_VERSION};
+
 /* Messages. Their structs are sent as they are in memory: every console runs the same build.
  *   HELLO  client -> host   joined (only for the "... JOINED" notice)
  *   READY  client -> host   has picked a car and started
@@ -85,6 +92,11 @@ static int popcount(uint32_t v) {
     int n = 0;
     for (; v; v &= v - 1) n++;
     return n;
+}
+
+/* Does this host run a game this console can race with? */
+static bool same_version(const NetHostInfo *h) {
+    return h->app_data_size >= (int)sizeof k_app && memcmp(h->app_data, k_app, sizeof k_app) == 0;
 }
 
 /* connected consoles other than this one (bit = node id) */
@@ -274,8 +286,9 @@ static void panel_keys(uint32_t down) {
     if (!s_open) return;
     if (net_active()) {
         if (down & KEY_B) {
+            bool host = net_is_host(); /* leave() clears it */
             leave();
-            note(net_is_host() ? "STOPPED HOSTING" : "LEFT THE RACE");
+            note(host ? "STOPPED HOSTING" : "LEFT THE RACE");
             s_page = PAGE_MAIN;
         }
         return;
@@ -285,8 +298,7 @@ static void panel_keys(uint32_t down) {
         if (down & KEY_B) s_open = false;
         if (down & KEY_A) {
             if (s_sel == 0) {
-                const uint8_t app[4] = {'P', 'X', 'R', 1}; /* game tag and version */
-                if (net_host(app, sizeof app)) {
+                if (net_host(k_app, sizeof k_app)) {
                     ng_end_session();
                     memset(s_ready, 0, sizeof s_ready);
                     note("HOSTING");
@@ -310,7 +322,9 @@ static void panel_keys(uint32_t down) {
             if (down & (KEY_DUP | KEY_CPAD_UP)) s_sel = (s_sel + s_nhosts - 1) % s_nhosts;
             if (down & (KEY_DDOWN | KEY_CPAD_DOWN)) s_sel = (s_sel + 1) % s_nhosts;
             if ((down & KEY_A) && s_scan_wait == 0) {
-                if (net_join(s_sel)) {
+                if (!same_version(&s_hosts[s_sel])) {
+                    note("THAT CONSOLE HAS ANOTHER VERSION");
+                } else if (net_join(s_sel)) {
                     snprintf(s_host_name, sizeof s_host_name, "%s", s_hosts[s_sel].host_name);
                     uint8_t hello = MSG_HELLO;
                     net_send(NET_HOST_NODE, &hello, 1);
@@ -414,14 +428,19 @@ bool ng_bottom_draw(void) {
                 line(90.0f, "NO RACES FOUND", 10.0f, 1, 1, 1);
             } else {
                 for (int i = 0; i < s_nhosts; i++) {
-                    snprintf(t, sizeof t, "%s%s  %d/%d", s_sel == i ? "> " : "  ", s_hosts[i].host_name,
-                             s_hosts[i].players, s_hosts[i].max_players);
+                    const char *mark = s_sel == i ? "> " : "  ";
+                    if (same_version(&s_hosts[i]))
+                        snprintf(t, sizeof t, "%s%s  %d/%d", mark, s_hosts[i].host_name,
+                                 s_hosts[i].players, s_hosts[i].max_players);
+                    else
+                        snprintf(t, sizeof t, "%s%s  OTHER VERSION", mark, s_hosts[i].host_name);
                     line(60.0f + i * 20.0f, t, 10.0f, s_sel == i ? 1.0f : 0.6f, s_sel == i ? 1.0f : 0.6f,
                          s_sel == i ? 1.0f : 0.6f);
                 }
             }
             line(214.0f, "A JOIN   Y SEARCH AGAIN   B BACK", 8.0f, 0.6f, 0.6f, 0.6f);
         }
+        if (notice) line(192.0f, s_note, 8.0f, 1.0f, 0.85f, 0.2f);
     } else if (stalled) {
         int p = 0;
         while (p < NR_MAX_PLAYERS && !(stalled & (1u << p))) p++;

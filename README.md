@@ -110,6 +110,9 @@ This fixed the same problem with NFSU2-3DS on a region-changed New 3DS.
    car; the host picks the mode, track and options.
 4. The race starts on every console once everyone has started.
 
+A host listed as **OTHER VERSION** runs a different wireless version of the port and can't be
+joined: put the same release on every console.
+
 If a console leaves or switches off mid-race, the others carry on after about 3 seconds.
 Download Play is not supported: every player needs the game installed.
 
